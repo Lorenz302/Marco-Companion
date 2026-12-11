@@ -1,0 +1,45 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Marco Companion",
+  "version": "1.3.0",
+  "identifier": "com.lorenz302.marco-companion",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1421",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Marco — Smart Deck Companion",
+        "width": 1020,
+        "height": 700,
+        "minWidth": 860,
+        "minHeight": 580,
+        "resizable": true,
+        "center": true,
+        "visible": false,
+        "backgroundColor": "#0e1114"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "resources": [
+      "resources/sensor-helper/*",
+      "resources/youtube-bridge/*",
+      "icons/icon.ico"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  }
+}

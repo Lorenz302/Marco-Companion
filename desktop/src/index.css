@@ -1,0 +1,73 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+}
+
+/* Light Mode surface, border, and text tokens (exact FFTP Tailwind v4 token map) */
+html[data-theme="light"] {
+  color-scheme: light;
+  --color-zinc-950: #f4f4f5;
+  --color-zinc-900: #ffffff;
+  --color-zinc-800: #e4e4e7;
+  --color-zinc-700: #d4d4d8;
+  --color-zinc-600: #a1a1aa;
+  --color-zinc-500: #52525b;
+  --color-zinc-400: #3f3f46;
+  --color-zinc-300: #27272a;
+  --color-zinc-200: #18181b;
+  --color-zinc-100: #09090b;
+  --color-emerald-400: #059669;
+  --color-emerald-300: #047857;
+  --color-amber-400: #d97706;
+  --color-rose-400: #e11d48;
+}
+
+html[data-theme="light"] .bg-sky-500.text-zinc-950 {
+  color: #ffffff;
+}
+
+/* BUG-10 FIX: Consistent custom range slider track (never flips white/gray!) */
+input[type="range"].marco-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  outline: none;
+}
+
+input[type="range"].marco-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: var(--color-sky-500, #0ea5e9);
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 8px rgb(0 0 0 / 0.45);
+  cursor: pointer;
+}
+
+/* Subtle FFTP-style scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgb(63 63 70 / 0.7);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(113 113 122 / 0.9);
+}
+html[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: rgb(161 161 170 / 0.7);
+}

@@ -1,0 +1,33 @@
+# Dependencies & package managers
+node_modules/
+
+# Rust / Tauri build outputs (~5.9 GB)
+desktop/src-tauri/target/
+
+# Frontend build outputs
+desktop/dist/
+desktop/.vite/
+
+# Arduino / ESP32 compiled binaries (~240 MB)
+firmware/*/build/
+
+# C# sensor-helper build outputs
+desktop/sensor-helper/bin/
+desktop/sensor-helper/obj/
+
+# Python cache
+**/__pycache__/
+*.py[cod]
+
+# Environment & secrets
+.env
+.env.*
+*.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/
+.idea/

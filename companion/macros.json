@@ -1,0 +1,14 @@
+{
+  "port": "COM10",
+  "baud": 115200,
+  "macros": [
+    { "slot": 1, "label": "1: Mute",     "type": "hotkey", "keys": ["ctrl", "shift", "m"] },
+    { "slot": 2, "label": "2: Deafen",   "type": "hotkey", "keys": ["ctrl", "shift", "d"] },
+    { "slot": 3, "label": "3: Snip",     "type": "hotkey", "keys": ["win", "shift", "s"] },
+    { "slot": 4, "label": "4: Play/P",   "type": "media",  "action": "play_pause" },
+    { "slot": 5, "label": "5: Vol +",    "type": "media",  "action": "vol_up" },
+    { "slot": 6, "label": "6: Vol -",    "type": "media",  "action": "vol_down" },
+    { "slot": 7, "label": "7: Calc",     "type": "app",    "command": "calc.exe" },
+    { "slot": 8, "label": "8: Desktop",  "type": "hotkey", "keys": ["win", "d"] }
+  ]
+}

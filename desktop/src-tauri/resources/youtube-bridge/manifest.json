@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Marco YouTube Bridge",
+  "version": "1.2.0",
+  "description": "Direct localhost bridge enabling 100% silent background Next & Previous YouTube controls for Marco Smart Deck (works on unfocused tabs & minimized windows!).",
+  "icons": {
+    "32": "icon32.png",
+    "128": "icon128.png"
+  },
+  "permissions": ["tabs", "scripting", "alarms"],
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "https://music.youtube.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}
