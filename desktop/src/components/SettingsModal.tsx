@@ -43,6 +43,7 @@ interface SettingsModalProps {
   onStartOta: () => void;
   onCancelOta: () => void;
   autoStart: boolean;
+  autoStartError: string | null;
   pawnioInstalled: boolean;
   ytBridgeConnected: boolean;
   gpuTemp: number;
@@ -74,6 +75,7 @@ export function SettingsModal({
   onStartOta,
   onCancelOta,
   autoStart,
+  autoStartError,
   pawnioInstalled,
   ytBridgeConnected,
   gpuTemp,
@@ -433,28 +435,33 @@ export function SettingsModal({
 
           {tab === "general" && (
             <>
-              <div className="p-4 rounded-xl border border-zinc-800 bg-zinc-950/60 flex items-center justify-between gap-4">
-                <div className="flex items-start gap-3">
-                  <Power className="w-5 h-5 text-sky-400 mt-0.5" />
-                  <div>
-                    <div className="text-sm font-semibold text-zinc-100">Launch on Windows Startup</div>
-                    <div className="text-xs text-zinc-400 mt-0.5">
-                      Starts silently as Administrator in your System Tray (zero UAC popup on boot) and auto-connects to Marco.
+              <div className="p-4 rounded-xl border border-zinc-800 bg-zinc-950/60 space-y-2">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-start gap-3">
+                    <Power className="w-5 h-5 text-sky-400 mt-0.5" />
+                    <div>
+                      <div className="text-sm font-semibold text-zinc-100">Launch on Windows Startup</div>
+                      <div className="text-xs text-zinc-400 mt-0.5">
+                        Uses Windows Task Scheduler to start silently as Administrator in your System Tray (zero UAC popup on boot). Note: elevated tasks live in Task Scheduler rather than Task Manager&apos;s Startup tab.
+                      </div>
                     </div>
                   </div>
-                </div>
-                <button
-                  onClick={() => onToggleAutoStart(!autoStart)}
-                  className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
-                    autoStart ? "bg-sky-500" : "bg-zinc-700"
-                  }`}
-                >
-                  <div
-                    className={`w-5 h-5 rounded-full bg-white transition-transform ${
-                      autoStart ? "translate-x-5" : "translate-x-0"
+                  <button
+                    onClick={() => onToggleAutoStart(!autoStart)}
+                    className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                      autoStart ? "bg-sky-500" : "bg-zinc-700"
                     }`}
-                  />
-                </button>
+                  >
+                    <div
+                      className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                        autoStart ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+                {autoStartError && (
+                  <div className="text-xs text-rose-400 pl-8">{autoStartError}</div>
+                )}
               </div>
 
               <div className="p-4 rounded-xl border border-zinc-800 bg-zinc-950/60 flex items-center justify-between gap-4">

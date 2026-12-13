@@ -151,17 +151,7 @@ const RUN_VALUE: &str = "MarcoCompanion";
 const TASK_NAME: &str = "MarcoCompanion";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-pub fn get_auto_start() -> bool {
-    use std::os::windows::process::CommandExt;
-    if let Ok(out) = std::process::Command::new("schtasks")
-        .args(["/Query", "/TN", TASK_NAME])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        if out.status.success() {
-            return true;
-        }
-    }
+fn has_legacy_run_key() -> bool {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(key) = hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_READ) {
         let val: Result<String, _> = key.get_value(RUN_VALUE);
@@ -170,36 +160,152 @@ pub fn get_auto_start() -> bool {
     false
 }
 
-pub fn set_auto_start(enabled: bool) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    // Remove legacy non-admin Run key so elevated startup has zero conflicts
+fn remove_legacy_run_key() {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok((key, _)) = hkcu.create_subkey(RUN_SUBKEY) {
         let _ = key.delete_value(RUN_VALUE);
     }
+}
+
+fn has_scheduled_task() -> bool {
+    use std::os::windows::process::CommandExt;
+    if let Ok(out) = std::process::Command::new("schtasks")
+        .args(["/Query", "/TN", TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        return out.status.success();
+    }
+    false
+}
+
+fn current_user_sid() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let sid = line.trim().rsplit(',').next()?.trim().trim_matches('"');
+    if sid.starts_with("S-1-") {
+        Some(sid.to_string())
+    } else {
+        None
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn get_auto_start() -> bool {
+    // Only report enabled when the elevated Task Scheduler entry actually exists.
+    // Legacy HKCU\...\Run entries are silently blocked by Windows for requireAdministrator apps.
+    has_scheduled_task()
+}
+
+pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // Always remove legacy non-admin Run key (Windows silently skips elevated apps in HKCU\Run)
+    remove_legacy_run_key();
 
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let tr = format!("\"{}\" --minimized", exe.display());
+        let exe_dir = exe
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let exe_str = exe.to_string_lossy().to_string();
+        let sid = current_user_sid().ok_or_else(|| {
+            "Could not resolve current Windows user SID for Task Scheduler.".to_string()
+        })?;
+
+        let xml = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n",
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n",
+                "  <RegistrationInfo>\r\n",
+                "    <Description>Auto-launch Marco Companion silently in the System Tray on Windows login (elevated, no UAC prompt).</Description>\r\n",
+                "  </RegistrationInfo>\r\n",
+                "  <Triggers>\r\n",
+                "    <LogonTrigger>\r\n",
+                "      <Enabled>true</Enabled>\r\n",
+                "      <UserId>{sid}</UserId>\r\n",
+                "      <Delay>PT5S</Delay>\r\n",
+                "    </LogonTrigger>\r\n",
+                "  </Triggers>\r\n",
+                "  <Principals>\r\n",
+                "    <Principal id=\"Author\">\r\n",
+                "      <UserId>{sid}</UserId>\r\n",
+                "      <LogonType>InteractiveToken</LogonType>\r\n",
+                "      <RunLevel>HighestAvailable</RunLevel>\r\n",
+                "    </Principal>\r\n",
+                "  </Principals>\r\n",
+                "  <Settings>\r\n",
+                "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n",
+                "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n",
+                "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n",
+                "    <AllowHardTerminate>true</AllowHardTerminate>\r\n",
+                "    <StartWhenAvailable>true</StartWhenAvailable>\r\n",
+                "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n",
+                "    <IdleSettings>\r\n",
+                "      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n",
+                "      <RestartOnIdle>false</RestartOnIdle>\r\n",
+                "    </IdleSettings>\r\n",
+                "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n",
+                "    <Enabled>true</Enabled>\r\n",
+                "    <Hidden>false</Hidden>\r\n",
+                "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n",
+                "    <WakeToRun>false</WakeToRun>\r\n",
+                "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n",
+                "    <Priority>7</Priority>\r\n",
+                "  </Settings>\r\n",
+                "  <Actions Context=\"Author\">\r\n",
+                "    <Exec>\r\n",
+                "      <Command>{cmd}</Command>\r\n",
+                "      <Arguments>--minimized</Arguments>\r\n",
+                "      <WorkingDirectory>{wd}</WorkingDirectory>\r\n",
+                "    </Exec>\r\n",
+                "  </Actions>\r\n",
+                "</Task>\r\n",
+            ),
+            sid = xml_escape(&sid),
+            cmd = xml_escape(&exe_str),
+            wd = xml_escape(&exe_dir),
+        );
+
+        let mut utf16_bytes: Vec<u8> = Vec::with_capacity(2 + xml.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]); // UTF-16LE BOM
+        for unit in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        let xml_path = std::env::temp_dir().join("marco_companion_autostart.xml");
+        fs::write(&xml_path, &utf16_bytes)
+            .map_err(|e| format!("Failed to write startup task XML: {}", e))?;
+
+        let xml_path_str = xml_path.to_string_lossy().to_string();
         let out = std::process::Command::new("schtasks")
-            .args([
-                "/Create",
-                "/F",
-                "/RL",
-                "HIGHEST",
-                "/SC",
-                "ONLOGON",
-                "/TN",
-                TASK_NAME,
-                "/TR",
-                &tr,
-            ])
+            .args(["/Create", "/F", "/TN", TASK_NAME, "/XML", &xml_path_str])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("Failed to schedule startup task: {}", e))?;
+
+        let _ = fs::remove_file(&xml_path);
+
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("Task Scheduler error: {}", err.trim()));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let msg = if !err.trim().is_empty() { err.trim() } else { stdout.trim() };
+            return Err(format!("Task Scheduler error: {}", msg));
         }
     } else {
         let _ = std::process::Command::new("schtasks")
@@ -208,4 +314,27 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
             .output();
     }
     Ok(())
+}
+
+/// Automatically migrates a legacy HKCU\...\Run entry (which Windows silently blocks for
+/// elevated apps) into the proper XML Task Scheduler entry on startup.
+pub fn migrate_auto_start_if_needed() -> Option<String> {
+    if !has_legacy_run_key() {
+        return None;
+    }
+    // Avoid pointing Task Scheduler at a cargo debug binary during development
+    if let Ok(exe) = std::env::current_exe() {
+        let p = exe.to_string_lossy().to_lowercase();
+        if p.contains("\\target\\debug\\") {
+            return None;
+        }
+    }
+    if has_scheduled_task() {
+        remove_legacy_run_key();
+        return Some("Removed legacy HKCU Run startup entry (Task Scheduler already active).".into());
+    }
+    match set_auto_start(true) {
+        Ok(()) => Some("Migrated Windows Auto-Launch to elevated Task Scheduler (fixes silent startup block).".into()),
+        Err(e) => Some(format!("Auto-Launch migration failed: {}", e)),
+    }
 }

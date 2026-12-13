@@ -138,6 +138,7 @@ export function App() {
   const [ports, setPorts] = useState<string[]>(["COM10"]);
   const [logs, setLogs] = useState<string[]>([]);
   const [autoStart, setAutoStart] = useState(false);
+  const [autoStartError, setAutoStartError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"buddy" | "macros" | "telemetry" | "media" | "gifs" | "logs">("buddy");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"appearance" | "display" | "general" | "addons">("appearance");
@@ -302,11 +303,15 @@ export function App() {
   };
 
   const handleToggleAutoStart = async (enabled: boolean) => {
+    setAutoStartError(null);
     try {
       await invoke("set_auto_start", { enabled });
-      setAutoStart(enabled);
+      const actual = await invoke<boolean>("get_auto_start");
+      setAutoStart(actual);
     } catch (e) {
-      console.error(e);
+      setAutoStartError(String(e));
+      const actual = await invoke<boolean>("get_auto_start").catch(() => autoStart);
+      setAutoStart(actual);
     }
   };
 
@@ -1318,6 +1323,7 @@ export function App() {
             invoke("cancel_ota_upload").catch(console.error);
           }}
           autoStart={autoStart}
+          autoStartError={autoStartError}
           pawnioInstalled={state.pawnio_installed}
           ytBridgeConnected={state.yt_bridge_connected}
           gpuTemp={state.gtmp}

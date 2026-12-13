@@ -1407,6 +1407,9 @@ pub fn run() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            if let Some(msg) = config::migrate_auto_start_if_needed() {
+                shared_setup.push_log(&handle, msg);
+            }
             start_serial_worker(Arc::clone(&shared_setup), handle.clone());
 
             // Part A Fix #5: Explicitly push 48x48 ICON_BIG + 16x16 ICON_SMALL via Win32 WM_SETICON
