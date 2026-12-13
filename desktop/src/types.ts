@@ -37,6 +37,29 @@ export interface WifiCfg {
   device_id: string;
 }
 
+export interface BambuCfg {
+  enabled: boolean;
+  ip: string;
+  serial: string;
+  access_code: string;
+}
+
+export interface BambuState {
+  connected: boolean;
+  active: boolean;
+  state: string;
+  pct: number;
+  eta_min: number;
+  layer: number;
+  total_layers: number;
+  job: string;
+  nozzle: number;
+  nozzle_tgt: number;
+  bed: number;
+  bed_tgt: number;
+  error: string;
+}
+
 export interface MarcoConfig {
   port: string;
   baud: number;
@@ -50,6 +73,7 @@ export interface MarcoConfig {
   fonts: MarcoFonts;
   joystick: JoystickCfg;
   wifi: WifiCfg;
+  bambu: BambuCfg;
   knob_action: MacroSlot;
   macros: MacroSlot[];
 }
@@ -92,6 +116,7 @@ export interface LiveState {
   wifi_rssi: number;
   wifi_ssids: string[];
   wifi_paired: boolean;
+  bambu: BambuState;
 }
 
 export interface GifProgressEvent {

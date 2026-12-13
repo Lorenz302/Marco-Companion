@@ -27,7 +27,7 @@
 #include <Preferences.h>
 using fs::File;
 
-constexpr const char* MARCO_FW_VER = "v1.20";
+constexpr const char* MARCO_FW_VER = "v1.22";
 
 enum FacePose {
   POSE_SLEEP = 0, POSE_SWEAT, POSE_VIBING, POSE_RAGE, POSE_SLEEPY_STIR,
@@ -94,9 +94,42 @@ unsigned long lastRgbTickMs = 0;
 
 FontPrefs fonts;
 
-constexpr int NUM_PAGES = 5;
-const char* TAB_NAMES[NUM_PAGES] = { "Buddy", "Macros", "Telemetry", "Media", "GIFs" };
+constexpr int MAX_PAGES = 6;
+const char* TAB_NAMES[MAX_PAGES] = { "Buddy", "Macros", "Telemetry", "Media", "GIFs", "Print" };
 int currentPage = 0;
+
+// v1.21: Dynamic Bambu Lab A1 Print Monitor Tab (only visible while actively printing!)
+bool bambuActive = false;
+String bambuStateStr = "IDLE";
+String bambuJob = "";
+int bambuPct = 0;
+int bambuEtaMin = 0;
+int bambuLayer = 0;
+int bambuTotalLayers = 0;
+int bambuNozzle = 0;
+int bambuNozzleTgt = 0;
+int bambuBed = 0;
+int bambuBedTgt = 0;
+bool printDirty = false;
+
+int visiblePageCount() {
+  return bambuActive ? 6 : 5;
+}
+
+// Keep GIFs ALWAYS as the very last tab; Print appears 2nd-to-last when active!
+int pageIdAtSlot(int slot) {
+  if (!bambuActive) return constrain(slot, 0, 4);
+  static const int ORDER_6[6] = { 0, 1, 2, 3, 5, 4 };
+  return ORDER_6[constrain(slot, 0, 5)];
+}
+
+int slotOfPage(int pageId) {
+  int n = visiblePageCount();
+  for (int i = 0; i < n; i++) {
+    if (pageIdAtSlot(i) == pageId) return i;
+  }
+  return 0;
+}
 
 // ============================================================================
 // Milestone 4.6: Full-Screen Animated GIF Player (Dynamic RAM + True-Color BE!)
@@ -1395,16 +1428,18 @@ void drawTabBar() {
   tft.fillRect(0, 0, 480, 42, colCard);
   tft.drawFastHLine(0, 41, 480, colBorder);
 
-  int tabW = 480 / NUM_PAGES;
+  int nPages = visiblePageCount();
+  int tabW = 480 / nPages;
   tft.setTextDatum(MC_DATUM);
 
-  for (int i = 0; i < NUM_PAGES; i++) {
+  for (int i = 0; i < nPages; i++) {
+    int pg = pageIdAtSlot(i);
     int x = i * tabW;
-    bool active = (i == currentPage);
+    bool active = (pg == currentPage);
     tft.setTextColor(active ? colAccentLt : colMuted, colCard);
-    drawStyledText(tft, TAB_NAMES[i], x + tabW / 2, 20, fonts.tab, false);
+    drawStyledText(tft, TAB_NAMES[pg], x + tabW / 2, 20, fonts.tab, false);
     if (active) {
-      tft.fillRect(x + 14, 39, tabW - 28, 3, colAccent);
+      tft.fillRect(x + 12, 39, tabW - 24, 3, colAccent);
     }
   }
 }
@@ -1836,6 +1871,102 @@ int decodeBase64(const char* in, uint8_t* out, int maxOut) {
   return outLen;
 }
 
+void drawPrintPage() {
+  if (volOverlayActive) return;
+  tft.fillRect(0, 42, 480, 240, colBg);
+
+  // Main print monitor card
+  int cx = 18, cy = 54, cw = 444, ch = 216;
+  tft.fillRoundRect(cx, cy, cw, ch, 12, colCard);
+  tft.drawRoundRect(cx, cy, cw, ch, 12, colBorder);
+
+  // Status badge pill (top-left)
+  uint16_t pillBg = COL_GREEN;
+  uint16_t pillFg = TFT_BLACK;
+  const char* stLbl = "PRINTING";
+  if (bambuStateStr == "PAUSE") {
+    pillBg = COL_AMBER;
+    stLbl = "PAUSED";
+  } else if (bambuStateStr == "PREPARE") {
+    pillBg = colAccent;
+    stLbl = "PREPARING";
+  }
+  tft.fillRoundRect(cx + 16, cy + 14, 96, 24, 6, pillBg);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(pillFg, pillBg);
+  tft.drawString(stLbl, cx + 64, cy + 26, 2);
+
+  // Job name (top-right of pill)
+  String jobDisp = bambuJob.length() > 0 ? bambuJob : "Bambu Lab A1 Print";
+  if ((int)jobDisp.length() > 28) jobDisp = jobDisp.substring(0, 26) + "..";
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(colText, colCard);
+  tft.drawString(jobDisp, cx + 124, cy + 26, 2);
+
+  // Giant Progress % (middle-left)
+  int pct = constrain(bambuPct, 0, 100);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(colAccentLt, colCard);
+  tft.setFreeFont(&FreeSansBold18pt7b);
+  tft.drawString(String(pct) + "%", cx + 18, cy + 58);
+  tft.setFreeFont(nullptr);
+
+  // ETA + Layer count (middle-right)
+  char etaBuf[28];
+  if (bambuEtaMin >= 60) {
+    snprintf(etaBuf, sizeof(etaBuf), "ETA: %dh %02dm", bambuEtaMin / 60, bambuEtaMin % 60);
+  } else if (bambuEtaMin > 0) {
+    snprintf(etaBuf, sizeof(etaBuf), "ETA: %dm left", bambuEtaMin);
+  } else {
+    snprintf(etaBuf, sizeof(etaBuf), "ETA: --");
+  }
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(colText, colCard);
+  tft.drawString(etaBuf, cx + cw - 18, cy + 56, 4);
+
+  char layerBuf[28];
+  if (bambuTotalLayers > 0) {
+    snprintf(layerBuf, sizeof(layerBuf), "Layer %d / %d", bambuLayer, bambuTotalLayers);
+  } else {
+    snprintf(layerBuf, sizeof(layerBuf), "Bambu Lab A1");
+  }
+  tft.setTextColor(colMuted, colCard);
+  tft.drawString(layerBuf, cx + cw - 18, cy + 90, 2);
+
+  // Thick Progress Bar
+  int bx = cx + 16, by = cy + 122, bw = cw - 32, bh = 24;
+  tft.fillRoundRect(bx, by, bw, bh, 12, colBg);
+  tft.drawRoundRect(bx, by, bw, bh, 12, colBorder);
+  int fw = (bw * pct) / 100;
+  if (fw > 0) {
+    int drawW = constrain(max(fw, 20), 0, bw);
+    tft.fillRoundRect(bx, by, drawW, bh, 12, colAccent);
+    if (drawW > 26) {
+      tft.fillRoundRect(bx + 7, by + 5, drawW - 14, 4, 2, colAccentLt);
+    }
+  }
+
+  // Bottom Row: Nozzle & Bed Temps
+  int pillW = (cw - 44) / 2;
+  int py = cy + 162;
+  tft.fillRoundRect(cx + 16, py, pillW, 38, 8, colBg);
+  tft.drawRoundRect(cx + 16, py, pillW, 38, 8, colBorder);
+  tft.fillRoundRect(cx + 28 + pillW, py, pillW, 38, 8, colBg);
+  tft.drawRoundRect(cx + 28 + pillW, py, pillW, 38, 8, colBorder);
+
+  char nozBuf[32], bedBuf[32];
+  snprintf(nozBuf, sizeof(nozBuf), "Nozzle: %d / %d C", bambuNozzle, bambuNozzleTgt);
+  snprintf(bedBuf, sizeof(bedBuf), "Bed: %d / %d C", bambuBed, bambuBedTgt);
+
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(bambuNozzle >= 150 ? COL_AMBER : colText, colBg);
+  tft.drawString(nozBuf, cx + 16 + pillW / 2, py + 19, 2);
+  tft.setTextColor(bambuBed >= 50 ? COL_AMBER : colText, colBg);
+  tft.drawString(bedBuf, cx + 28 + pillW + pillW / 2, py + 19, 2);
+
+  printDirty = false;
+}
+
 void drawPageContent() {
   if (currentPage == 4) {
     drawGifPage();
@@ -1861,6 +1992,8 @@ void drawPageContent() {
     drawTelemetryCards();
   } else if (currentPage == 3) {
     drawMediaPage();
+  } else if (currentPage == 5) {
+    drawPrintPage();
   }
 }
 
@@ -1930,6 +2063,15 @@ void handleDisconnect() {
   mediaArtist  = "";
   mediaPlaying = false;
   mediaBmpReady = false;
+  if (bambuActive) {
+    bambuActive = false;
+    if (currentPage == 5) {
+      currentPage = 0;
+      redrawAll();
+    } else if (currentPage != 4 || gifCount == 0) {
+      drawTabBar();
+    }
+  }
   currentPose  = POSE_SLEEP;
   lastEmittedPose = -1;
   sleepStirUntil = 0;
@@ -1951,7 +2093,9 @@ void changePage(int delta, bool fromJoystick) {
   unsigned long now = millis();
   if (fromJoystick && (now - lastJoyMoveMs < JOY_COOLDOWN_MS)) return;
 
-  int next = constrain(currentPage + delta, 0, NUM_PAGES - 1);
+  int curSlot = slotOfPage(currentPage);
+  int nextSlot = constrain(curSlot + delta, 0, visiblePageCount() - 1);
+  int next = pageIdAtSlot(nextSlot);
   if (next != currentPage) {
     bool leavingFullGif = (currentPage == 4);
     volOverlayActive = false;
@@ -2538,6 +2682,43 @@ void processSerialJson(const String& line, bool fromWifi = false) {
     return;
   }
 
+  // v1.21: Bambu Lab A1 Print Monitor dynamic tab state {"bambu":{...}}
+  if (doc["bambu"].is<JsonObject>()) {
+    JsonObject b = doc["bambu"].as<JsonObject>();
+    bool wasActive = bambuActive;
+    bambuActive = b["act"] | false;
+    if (b["st"].is<const char*>())  bambuStateStr = String(b["st"].as<const char*>());
+    if (b["job"].is<const char*>()) bambuJob      = String(b["job"].as<const char*>());
+    if (!b["pct"].isNull())  bambuPct         = b["pct"].as<int>();
+    if (!b["eta"].isNull())  bambuEtaMin      = b["eta"].as<int>();
+    if (!b["ly"].isNull())   bambuLayer       = b["ly"].as<int>();
+    if (!b["tly"].isNull())  bambuTotalLayers = b["tly"].as<int>();
+    if (!b["noz"].isNull())  bambuNozzle      = b["noz"].as<int>();
+    if (!b["ntgt"].isNull()) bambuNozzleTgt   = b["ntgt"].as<int>();
+    if (!b["bed"].isNull())  bambuBed         = b["bed"].as<int>();
+    if (!b["btgt"].isNull()) bambuBedTgt      = b["btgt"].as<int>();
+
+    if (!wasActive && bambuActive) {
+      sfxMacro();
+      showToast("Print Started!", 2000);
+      if (!volOverlayActive && (currentPage != 4 || gifCount == 0)) drawTabBar();
+    } else if (wasActive && !bambuActive) {
+      bool finished = (bambuStateStr == "FINISH");
+      if (finished) sfxStartup();
+      else sfxBoopConfused();
+      showToast(finished ? "Print Complete!" : "Print Stopped", 2600);
+      if (currentPage == 5) {
+        currentPage = 0;
+        redrawAll();
+      } else if (!volOverlayActive && (currentPage != 4 || gifCount == 0)) {
+        drawTabBar();
+      }
+    } else if (currentPage == 5 && bambuActive) {
+      printDirty = true;
+    }
+    return;
+  }
+
   // v1.17: Clean toast message from Companion (e.g. programmable knob press)
   if (doc["toast"].is<const char*>()) {
     showToast(String(doc["toast"].as<const char*>()), 1500);
@@ -2663,12 +2844,12 @@ void updateRgbRainbow(unsigned long now) {
   setAccentFromRgb(r, g, b);
 
   if (currentPage != 4 || gifCount == 0 || volOverlayActive) {
-    int tabW = 480 / NUM_PAGES;
-    int x = currentPage * tabW;
+    int tabW = 480 / visiblePageCount();
+    int x = slotOfPage(currentPage) * tabW;
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(colAccentLt, colCard);
     drawStyledText(tft, TAB_NAMES[currentPage], x + tabW / 2, 20, fonts.tab, false);
-    tft.fillRect(x + 14, 39, tabW - 28, 3, colAccent);
+    tft.fillRect(x + 12, 39, tabW - 24, 3, colAccent);
     statusDirty = true;
   }
 
@@ -3050,6 +3231,7 @@ void loop() {
 
   if (currentPage == 2 && statsDirty) drawTelemetryCards();
   if (currentPage == 3 && mediaDirty) drawMediaPage();
+  if (currentPage == 5 && printDirty) drawPrintPage();
   if (statusDirty && (currentPage != 4 || gifCount == 0 || volOverlayActive)) drawStatusBar();
   updateDeskBuddyAnimation(now);
 

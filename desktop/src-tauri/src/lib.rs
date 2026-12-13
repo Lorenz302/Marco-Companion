@@ -1,3 +1,4 @@
+mod bambu;
 mod config;
 mod gif_opt;
 mod media_bmp;
@@ -61,6 +62,7 @@ pub struct LiveState {
     pub wifi_rssi: i32,
     pub wifi_ssids: Vec<String>,
     pub wifi_paired: bool,
+    pub bambu: bambu::BambuState,
 }
 
 impl Default for LiveState {
@@ -91,6 +93,7 @@ impl Default for LiveState {
             wifi_rssi: 0,
             wifi_ssids: Vec::new(),
             wifi_paired: false,
+            bambu: bambu::BambuState::default(),
         }
     }
 }
@@ -158,6 +161,8 @@ pub struct SharedApp {
     pub sync_buzzer: AtomicBool,
     pub sync_joystick: AtomicBool,
     pub sync_fonts: AtomicBool,
+    pub sync_bambu: AtomicBool,
+    pub bambu_reconnect: AtomicBool,
     pub fast_media_sync: AtomicBool, // BUG-14 FIX: Immediate media re-poll after PLAY_PAUSE/NEXT/PREV!
     pub reconnect_requested: AtomicBool,
     pub shutdown_requested: AtomicBool,
@@ -568,6 +573,12 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                     let _ = port.write_all(b"{\"gif_ls\":true}\n");
                     let _ = port.write_all(b"{\"fw_ver\":1}\n");
                     let _ = port.write_all(b"{\"wifi_info\":true}\n");
+                    {
+                        let b_snap = shared.state.lock().unwrap().bambu.clone();
+                        if b_snap.active {
+                            let _ = port.write_all(bambu::build_bambu_packet(&b_snap).as_bytes());
+                        }
+                    }
                     let _ = port.flush();
 
                     let mut last_send = Instant::now() - Duration::from_secs(2);
@@ -763,6 +774,11 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                                     cfg_now.joystick.swap_xy, cfg_now.joystick.invert_x, cfg_now.joystick.invert_y
                                 ),
                             );
+                        }
+                        if shared.sync_bambu.swap(false, Ordering::Relaxed) {
+                            let b_snap = shared.state.lock().unwrap().bambu.clone();
+                            let _ = port.write_all(bambu::build_bambu_packet(&b_snap).as_bytes());
+                            let _ = port.flush();
                         }
 
                         // BUG-14 FIX: Fast media sync 160ms after PLAY_PAUSE / NEXT / PREV!
@@ -1221,6 +1237,10 @@ fn save_config(cfg: MarcoConfig, shared: State<Arc<SharedApp>>) -> Result<(), St
     let old = shared.config.lock().unwrap().clone();
     config::save_config(&cfg)?;
     *shared.config.lock().unwrap() = cfg.clone();
+
+    if cfg.bambu != old.bambu {
+        shared.bambu_reconnect.store(true, Ordering::Relaxed);
+    }
 
     if cfg.port != old.port || cfg.wifi.connection_mode != old.wifi.connection_mode {
         shared.reconnect_requested.store(true, Ordering::Relaxed);
@@ -1783,6 +1803,8 @@ pub fn run() {
         sync_buzzer: AtomicBool::new(false),
         sync_joystick: AtomicBool::new(false),
         sync_fonts: AtomicBool::new(false),
+        sync_bambu: AtomicBool::new(false),
+        bambu_reconnect: AtomicBool::new(false),
         fast_media_sync: AtomicBool::new(false),
         reconnect_requested: AtomicBool::new(false),
         shutdown_requested: AtomicBool::new(false),
@@ -1831,6 +1853,7 @@ pub fn run() {
                 shared_setup.push_log(&handle, msg);
             }
             start_udp_discovery_listener(Arc::clone(&shared_setup));
+            bambu::start_bambu_worker(Arc::clone(&shared_setup), handle.clone());
             start_serial_worker(Arc::clone(&shared_setup), handle.clone());
 
             // Part A Fix #5: Explicitly push 48x48 ICON_BIG + 16x16 ICON_SMALL via Win32 WM_SETICON

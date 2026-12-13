@@ -93,6 +93,19 @@ impl Default for WifiCfg {
     }
 }
 
+// v1.4.0: Bambu Lab A1 local LAN MQTT print monitor
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BambuCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub access_code: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarcoConfig {
     pub port: String,
@@ -112,6 +125,8 @@ pub struct MarcoConfig {
     pub joystick: JoystickCfg,
     #[serde(default)]
     pub wifi: WifiCfg,
+    #[serde(default)]
+    pub bambu: BambuCfg,
     #[serde(default = "default_knob_action")]
     pub knob_action: MacroSlot,
     pub macros: Vec<MacroSlot>,
@@ -132,6 +147,7 @@ impl Default for MarcoConfig {
             fonts: MarcoFonts::default(),
             joystick: JoystickCfg::default(),
             wifi: WifiCfg::default(),
+            bambu: BambuCfg::default(),
             knob_action: default_knob_action(),
             macros: vec![
                 MacroSlot { slot: 1,  label: "1: Mute".into(),   kind: "hotkey".into(), value: "ctrl+shift+m".into() },

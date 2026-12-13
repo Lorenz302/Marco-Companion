@@ -60,6 +60,7 @@ const DEFAULT_CONFIG: MarcoConfig = {
   fonts: { tab: 1, macro_tile: 1, telemetry: 1, media: 1, status: 1 },
   joystick: { swap_xy: false, invert_x: false, invert_y: false },
   wifi: { connection_mode: "auto", paired: false, pair_token: "", device_ip: "", device_id: "" },
+  bambu: { enabled: false, ip: "", serial: "", access_code: "" },
   knob_action: DEFAULT_KNOB_ACTION,
   macros: [],
 };
@@ -90,6 +91,21 @@ const DEFAULT_STATE: LiveState = {
   wifi_rssi: 0,
   wifi_ssids: [],
   wifi_paired: false,
+  bambu: {
+    connected: false,
+    active: false,
+    state: "IDLE",
+    pct: 0,
+    eta_min: 0,
+    layer: 0,
+    total_layers: 0,
+    job: "",
+    nozzle: 0,
+    nozzle_tgt: 0,
+    bed: 0,
+    bed_tgt: 0,
+    error: "",
+  },
 };
 
 function formatUptime(secs: number): string {
@@ -196,6 +212,7 @@ export function App() {
           fonts: { ...DEFAULT_CONFIG.fonts, ...(cfg.fonts || {}) },
           joystick: { ...DEFAULT_CONFIG.joystick, ...(cfg.joystick || {}) },
           wifi: { ...DEFAULT_CONFIG.wifi, ...(cfg.wifi || {}) },
+          bambu: { ...DEFAULT_CONFIG.bambu, ...(cfg.bambu || {}) },
           knob_action: { ...DEFAULT_KNOB_ACTION, ...(cfg.knob_action || {}), slot: 0 },
         };
         setConfig(safeCfg);
@@ -1569,6 +1586,7 @@ export function App() {
             const freshCfg = await invoke<MarcoConfig>("get_config");
             setConfig((prev) => ({ ...prev, wifi: { ...DEFAULT_CONFIG.wifi, ...(freshCfg.wifi || {}) } }));
           }}
+          bambu={state.bambu}
           pawnioInstalled={state.pawnio_installed}
           ytBridgeConnected={state.yt_bridge_connected}
           gpuTemp={state.gtmp}

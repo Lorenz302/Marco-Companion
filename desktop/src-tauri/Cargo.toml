@@ -24,6 +24,8 @@ chrono = "0.4"
 rfd = "0.15"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["gif"] }
+rumqttc = { version = "0.24", default-features = false, features = ["use-rustls"] }
+rustls = { version = "0.22", default-features = false, features = ["ring", "tls12"] }
 windows = { version = "0.58", features = [
   "Foundation",
   "Media_Control",

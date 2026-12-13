@@ -13,6 +13,7 @@ import {
   Moon,
   Palette,
   Power,
+  Printer,
   Puzzle,
   RefreshCw,
   RotateCcw,
@@ -27,7 +28,7 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import type { ConnectionMode, MarcoConfig, MarcoFonts, OtaProgressEvent, ThemeMode } from "../types";
+import type { BambuState, ConnectionMode, MarcoConfig, MarcoFonts, OtaProgressEvent, ThemeMode } from "../types";
 import {
   ACCENT_PRESETS,
   BG_PRESETS,
@@ -57,6 +58,7 @@ interface SettingsModalProps {
   onPairWifi: (ssid: string, password: string) => Promise<string>;
   onRemoveWifi: (ssid: string) => Promise<void>;
   onUnpairWifi: () => Promise<void>;
+  bambu: BambuState;
   pawnioInstalled: boolean;
   ytBridgeConnected: boolean;
   gpuTemp: number;
@@ -98,6 +100,7 @@ export function SettingsModal({
   onPairWifi,
   onRemoveWifi,
   onUnpairWifi,
+  bambu,
   pawnioInstalled,
   ytBridgeConnected,
   gpuTemp,
@@ -113,6 +116,7 @@ export function SettingsModal({
   const [ssidInput, setSsidInput] = useState("");
   const [passInput, setPassInput] = useState("");
   const [showPass, setShowPass] = useState(false);
+  const [showBambuCode, setShowBambuCode] = useState(false);
   const [wifiMsg, setWifiMsg] = useState<string | null>(null);
   const [wifiErr, setWifiErr] = useState(false);
   const [pairingBusy, setPairingBusy] = useState(false);
@@ -908,6 +912,107 @@ export function SettingsModal({
                 </div>
               </div>
 
+              {/* Bambu Lab A1 Local LAN Print Monitor (Dynamic Print Tab on Marco) */}
+              <div className="p-4 rounded-xl border border-zinc-800 bg-zinc-950/60 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <Printer className="w-5 h-5 text-sky-400 mt-0.5 shrink-0" />
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-zinc-100">Bambu Lab A1 Print Monitor</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                            bambu.active
+                              ? "bg-emerald-500/15 text-emerald-400"
+                              : bambu.connected
+                                ? "bg-emerald-500/15 text-emerald-400"
+                                : config.bambu.enabled
+                                  ? "bg-amber-500/15 text-amber-400"
+                                  : "bg-zinc-800 text-zinc-400"
+                          }`}
+                        >
+                          {bambu.active
+                            ? `${bambu.state} · ${bambu.pct}%`
+                            : bambu.connected
+                              ? "Connected (Idle)"
+                              : config.bambu.enabled
+                                ? "Connecting..."
+                                : "Disabled"}
+                        </span>
+                      </div>
+                      <div className="text-xs text-zinc-400 mt-0.5">
+                        Shows a dynamic <strong className="text-zinc-200">Print</strong> tab on Marco only while a print is running (works even when Bambu Studio is closed).
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() =>
+                      onUpdateConfig({
+                        ...config,
+                        bambu: { ...config.bambu, enabled: !config.bambu.enabled },
+                      })
+                    }
+                    className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
+                      config.bambu.enabled ? "bg-sky-500" : "bg-zinc-700"
+                    }`}
+                  >
+                    <div
+                      className={`w-5 h-5 rounded-full bg-white transition-transform ${
+                        config.bambu.enabled ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    value={config.bambu.ip}
+                    onChange={(e) =>
+                      onUpdateConfig({ ...config, bambu: { ...config.bambu, ip: e.target.value } })
+                    }
+                    placeholder="Printer IP (e.g. 192.168.1.50)"
+                    className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
+                  />
+                  <input
+                    value={config.bambu.serial}
+                    onChange={(e) =>
+                      onUpdateConfig({ ...config, bambu: { ...config.bambu, serial: e.target.value } })
+                    }
+                    placeholder="Serial Number"
+                    className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
+                  />
+                  <div className="relative flex items-center">
+                    <input
+                      type={showBambuCode ? "text" : "password"}
+                      value={config.bambu.access_code}
+                      onChange={(e) =>
+                        onUpdateConfig({
+                          ...config,
+                          bambu: { ...config.bambu, access_code: e.target.value },
+                        })
+                      }
+                      placeholder="LAN Access Code"
+                      className="w-full pl-3 pr-8 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowBambuCode((v) => !v)}
+                      className="absolute right-2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                    >
+                      {showBambuCode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-zinc-500">
+                  Find on A1 screen: Settings → LAN Only Mode (IP &amp; Access Code), Settings → Device (Serial Number).
+                </div>
+
+                {bambu.error && config.bambu.enabled && (
+                  <div className="text-xs text-rose-400 font-mono truncate">{bambu.error}</div>
+                )}
+              </div>
+
               {/* PawnIO Sensor Driver */}
               <div className="p-4 rounded-xl border border-zinc-800 bg-zinc-950/60 flex items-center justify-between gap-4">
                 <div className="flex items-start gap-3">
@@ -926,7 +1031,7 @@ export function SettingsModal({
                       </span>
                     </div>
                     <div className="text-xs text-zinc-400 mt-0.5">
-                      Official Microsoft-signed driver powering standalone Ryzen/Intel CPU °C (zero HWiNFO64 needed!).
+                      Official Microsoft-signed driver powering standalone Ryzen/Intel CPU °C.
                     </div>
                   </div>
                 </div>
