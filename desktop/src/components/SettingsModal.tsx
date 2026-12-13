@@ -4,6 +4,8 @@ import {
   Check,
   Cpu,
   Download,
+  Eye,
+  EyeOff,
   FolderOpen,
   Gamepad2,
   Loader2,
@@ -18,12 +20,14 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Trash2,
   Type,
   Usb,
   Volume2,
+  Wifi,
   X,
 } from "lucide-react";
-import type { MarcoConfig, MarcoFonts, OtaProgressEvent, ThemeMode } from "../types";
+import type { ConnectionMode, MarcoConfig, MarcoFonts, OtaProgressEvent, ThemeMode } from "../types";
 import {
   ACCENT_PRESETS,
   BG_PRESETS,
@@ -44,6 +48,15 @@ interface SettingsModalProps {
   onCancelOta: () => void;
   autoStart: boolean;
   autoStartError: string | null;
+  transport: "none" | "usb" | "wifi";
+  wifiIp: string;
+  wifiSsid: string;
+  wifiRssi: number;
+  wifiSsids: string[];
+  wifiPaired: boolean;
+  onPairWifi: (ssid: string, password: string) => Promise<string>;
+  onRemoveWifi: (ssid: string) => Promise<void>;
+  onUnpairWifi: () => Promise<void>;
   pawnioInstalled: boolean;
   ytBridgeConnected: boolean;
   gpuTemp: number;
@@ -76,6 +89,15 @@ export function SettingsModal({
   onCancelOta,
   autoStart,
   autoStartError,
+  transport,
+  wifiIp,
+  wifiSsid,
+  wifiRssi,
+  wifiSsids,
+  wifiPaired,
+  onPairWifi,
+  onRemoveWifi,
+  onUnpairWifi,
   pawnioInstalled,
   ytBridgeConnected,
   gpuTemp,
@@ -88,6 +110,12 @@ export function SettingsModal({
   onClose,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<"appearance" | "display" | "general" | "addons">(initialTab);
+  const [ssidInput, setSsidInput] = useState("");
+  const [passInput, setPassInput] = useState("");
+  const [showPass, setShowPass] = useState(false);
+  const [wifiMsg, setWifiMsg] = useState<string | null>(null);
+  const [wifiErr, setWifiErr] = useState(false);
+  const [pairingBusy, setPairingBusy] = useState(false);
   const isRgb = config.accent_color === RGB_ACCENT_VALUE;
 
   const setThemeMode = (mode: ThemeMode) =>
@@ -596,6 +624,177 @@ export function SettingsModal({
                 </button>
               </div>
 
+              {/* v1.4.0: Wireless Mode (Wi-Fi) & "Pair to This PC" (up to 8 saved 2.4 GHz networks) */}
+              <div className="p-4 rounded-xl border border-zinc-800 bg-zinc-950/60 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Wifi className="w-4 h-4 text-sky-400" />
+                    <span className="text-sm font-semibold text-zinc-100">Wireless Mode &amp; Pair to This PC</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                        wifiPaired || config.wifi.paired
+                          ? "bg-emerald-500/15 text-emerald-400"
+                          : "bg-zinc-800 text-zinc-400"
+                      }`}
+                    >
+                      {wifiPaired || config.wifi.paired ? "Paired" : "Not Paired"}
+                    </span>
+                  </div>
+                  {(wifiPaired || config.wifi.paired) && (
+                    <button
+                      onClick={async () => {
+                        setWifiMsg(null);
+                        setWifiErr(false);
+                        try {
+                          await onUnpairWifi();
+                          setWifiMsg("Unpaired Marco & cleared saved Wi-Fi networks.");
+                        } catch (e) {
+                          setWifiErr(true);
+                          setWifiMsg(String(e));
+                        }
+                      }}
+                      className="text-[11px] text-rose-400 hover:text-rose-300 font-medium cursor-pointer"
+                    >
+                      Unpair / Forget All
+                    </button>
+                  )}
+                </div>
+
+                <div className="text-xs text-zinc-400">
+                  Run Marco completely cable-free over 2.4 GHz Wi-Fi (telemetry, macros, media, GIFs &amp; Wi-Fi OTA). Only this paired PC can connect.
+                </div>
+
+                {/* Connection Mode selector */}
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-medium text-zinc-300">Connection Mode</span>
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        { id: "auto", label: "Auto (USB → Wi-Fi)" },
+                        { id: "usb", label: "USB Only" },
+                        { id: "wifi", label: "Wi-Fi Only" },
+                      ] as { id: ConnectionMode; label: string }[]
+                    ).map((m) => {
+                      const active = (config.wifi?.connection_mode || "auto") === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          onClick={() =>
+                            onUpdateConfig({
+                              ...config,
+                              wifi: { ...config.wifi, connection_mode: m.id },
+                            })
+                          }
+                          className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                            active
+                              ? "border-sky-500 bg-sky-500/15 text-sky-300"
+                              : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Live Wi-Fi status strip */}
+                {(wifiIp || config.wifi.device_ip || wifiSsid) && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2 rounded-lg bg-zinc-900/90 border border-zinc-800/80 text-[11px] text-zinc-300 font-mono">
+                    <span>Link: <strong className={transport === "wifi" ? "text-emerald-400" : "text-sky-400"}>{transport.toUpperCase()}</strong></span>
+                    {wifiSsid && <span>SSID: <strong>{wifiSsid}</strong></span>}
+                    {(wifiIp || config.wifi.device_ip) && <span>IP: <strong>{wifiIp || config.wifi.device_ip}</strong></span>}
+                    {wifiRssi !== 0 && <span>Signal: <strong>{wifiRssi} dBm</strong></span>}
+                  </div>
+                )}
+
+                {/* Add / Pair 2.4 GHz Wi-Fi Form */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    value={ssidInput}
+                    onChange={(e) => setSsidInput(e.target.value)}
+                    placeholder="2.4 GHz Wi-Fi Name (SSID)"
+                    className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs text-zinc-100 focus:outline-none focus:border-sky-500"
+                  />
+                  <div className="relative flex items-center">
+                    <input
+                      type={showPass ? "text" : "password"}
+                      value={passInput}
+                      onChange={(e) => setPassInput(e.target.value)}
+                      placeholder="Wi-Fi Password"
+                      className="w-full pl-3 pr-8 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs text-zinc-100 focus:outline-none focus:border-sky-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPass((v) => !v)}
+                      className="absolute right-2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                    >
+                      {showPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-zinc-500">
+                    Saves up to 8 networks on Marco (plug USB once for brand-new Wi-Fi).
+                  </span>
+                  <button
+                    disabled={!connected || pairingBusy || !ssidInput.trim()}
+                    onClick={async () => {
+                      setPairingBusy(true);
+                      setWifiMsg(null);
+                      setWifiErr(false);
+                      try {
+                        const msg = await onPairWifi(ssidInput.trim(), passInput);
+                        setWifiMsg(msg);
+                        setSsidInput("");
+                        setPassInput("");
+                      } catch (e) {
+                        setWifiErr(true);
+                        setWifiMsg(String(e));
+                      } finally {
+                        setPairingBusy(false);
+                      }
+                    }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-zinc-950 text-xs font-bold transition-colors cursor-pointer shrink-0"
+                  >
+                    {pairingBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wifi className="w-3.5 h-3.5" />}
+                    {wifiPaired || config.wifi.paired ? "Add Wi-Fi Network" : "Pair to This PC"}
+                  </button>
+                </div>
+
+                {wifiMsg && (
+                  <div className={`text-xs ${wifiErr ? "text-rose-400" : "text-sky-400"}`}>{wifiMsg}</div>
+                )}
+
+                {/* Saved Wi-Fi Networks on Marco */}
+                {wifiSsids.length > 0 && (
+                  <div className="space-y-1.5 pt-1 border-t border-zinc-800/80">
+                    <div className="text-[11px] font-medium text-zinc-400">
+                      Saved Networks on Marco ({wifiSsids.length}/8)
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {wifiSsids.map((s) => (
+                        <span
+                          key={s}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-800 bg-zinc-900 text-xs text-zinc-200"
+                        >
+                          <Wifi className={`w-3 h-3 ${s === wifiSsid ? "text-emerald-400" : "text-zinc-500"}`} />
+                          {s}
+                          <button
+                            onClick={() => onRemoveWifi(s)}
+                            title={`Remove ${s}`}
+                            className="text-zinc-500 hover:text-rose-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div className="p-4 rounded-xl border border-zinc-800 bg-zinc-950/60 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
@@ -629,7 +828,7 @@ export function SettingsModal({
                     <Cpu className="w-5 h-5 text-sky-400 mt-0.5 shrink-0" />
                     <div>
                       <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-zinc-100">Marco Firmware Update (USB OTA)</span>
+                        <span className="text-sm font-semibold text-zinc-100">Marco Firmware Update (USB / Wi-Fi OTA)</span>
                         {fwVer && (
                           <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-sky-500/15 text-sky-300">
                             {fwVer}

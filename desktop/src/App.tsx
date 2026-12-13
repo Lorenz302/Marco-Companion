@@ -40,6 +40,13 @@ import { AppPickerModal } from "./components/AppPickerModal";
 import { MarcoFaceCanvas } from "./components/MarcoFaceCanvas";
 import { SparklineChart } from "./components/SparklineChart";
 
+const DEFAULT_KNOB_ACTION: MacroSlot = {
+  slot: 0,
+  label: "Play/Pause",
+  kind: "media",
+  value: "play_pause",
+};
+
 const DEFAULT_CONFIG: MarcoConfig = {
   port: "COM10",
   baud: 460800,
@@ -52,6 +59,8 @@ const DEFAULT_CONFIG: MarcoConfig = {
   youtube_focus_fallback: false,
   fonts: { tab: 1, macro_tile: 1, telemetry: 1, media: 1, status: 1 },
   joystick: { swap_xy: false, invert_x: false, invert_y: false },
+  wifi: { connection_mode: "auto", paired: false, pair_token: "", device_ip: "", device_id: "" },
+  knob_action: DEFAULT_KNOB_ACTION,
   macros: [],
 };
 
@@ -75,6 +84,12 @@ const DEFAULT_STATE: LiveState = {
   fs_total: 0,
   yt_bridge_connected: false,
   fw_ver: "",
+  transport: "none",
+  wifi_ip: "",
+  wifi_ssid: "",
+  wifi_rssi: 0,
+  wifi_ssids: [],
+  wifi_paired: false,
 };
 
 function formatUptime(secs: number): string {
@@ -134,6 +149,7 @@ function formatRecordedKey(e: KeyboardEvent, pinnedMods: Set<ModKey>): string | 
 export function App() {
   const [config, setConfig] = useState<MarcoConfig>(DEFAULT_CONFIG);
   const [draftMacros, setDraftMacros] = useState<MacroSlot[]>([]);
+  const [draftKnobAction, setDraftKnobAction] = useState<MacroSlot>(DEFAULT_KNOB_ACTION);
   const [state, setState] = useState<LiveState>(DEFAULT_STATE);
   const [ports, setPorts] = useState<string[]>(["COM10"]);
   const [logs, setLogs] = useState<string[]>([]);
@@ -179,9 +195,12 @@ export function App() {
           ...cfg,
           fonts: { ...DEFAULT_CONFIG.fonts, ...(cfg.fonts || {}) },
           joystick: { ...DEFAULT_CONFIG.joystick, ...(cfg.joystick || {}) },
+          wifi: { ...DEFAULT_CONFIG.wifi, ...(cfg.wifi || {}) },
+          knob_action: { ...DEFAULT_KNOB_ACTION, ...(cfg.knob_action || {}), slot: 0 },
         };
         setConfig(safeCfg);
         setDraftMacros(safeCfg.macros);
+        setDraftKnobAction(safeCfg.knob_action);
         setState(st);
         setPorts(pList.length ? pList : [safeCfg.port]);
         setLogs(initLogs);
@@ -263,9 +282,13 @@ export function App() {
       }
       const combo = formatRecordedKey(e, recMods);
       if (combo) {
-        setDraftMacros((prev) =>
-          prev.map((m, i) => (i === recordingIdx ? { ...m, value: combo } : m)),
-        );
+        if (recordingIdx === -1) {
+          setDraftKnobAction((prev) => ({ ...prev, value: combo }));
+        } else {
+          setDraftMacros((prev) =>
+            prev.map((m, i) => (i === recordingIdx ? { ...m, value: combo } : m)),
+          );
+        }
         setRecordingIdx(null);
         setRecMods(new Set());
       }
@@ -296,7 +319,7 @@ export function App() {
   };
 
   const handleSaveMacros = async () => {
-    const next: MarcoConfig = { ...config, macros: draftMacros };
+    const next: MarcoConfig = { ...config, macros: draftMacros, knob_action: draftKnobAction };
     await persistConfig(next);
     setSavedBanner(true);
     window.setTimeout(() => setSavedBanner(false), 1800);
@@ -382,6 +405,11 @@ export function App() {
 
   const applyPickedApp = (name: string, path: string) => {
     if (appPickerIdx === null) return;
+    if (appPickerIdx === -1) {
+      setDraftKnobAction((prev) => ({ ...prev, value: path, label: name.slice(0, 14) }));
+      setAppPickerIdx(null);
+      return;
+    }
     setDraftMacros((prev) =>
       prev.map((m, i) => {
         if (i !== appPickerIdx) return m;
@@ -410,9 +438,18 @@ export function App() {
                   state.connected ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400"
                 }`}
               />
-              <span className="text-xs font-medium text-zinc-200">{state.port}</span>
+              <span className="text-xs font-medium text-zinc-200 flex items-center gap-1">
+                {state.transport === "wifi" ? (
+                  <>
+                    <Wifi className="w-3.5 h-3.5 text-emerald-400" />
+                    {state.wifi_ip || "Wi-Fi"}
+                  </>
+                ) : (
+                  state.port
+                )}
+              </span>
               <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[11px] text-zinc-400">
-                v1.2.7
+                {state.fw_ver || "v1.4.0"}
               </span>
               <span
                 className={`text-xs font-semibold ${
@@ -529,7 +566,9 @@ export function App() {
                   >
                     {state.connected ? "PC LIVE · AWAKE" : "OFFLINE · SLEEPING"}
                   </span>
-                  <span className="text-xs text-zinc-500 font-mono">{state.port}</span>
+                  <span className="text-xs text-zinc-500 font-mono">
+                    {state.transport === "wifi" ? `Wi-Fi · ${state.wifi_ip}` : state.port}
+                  </span>
                 </div>
                 <p className="text-xs text-zinc-400">
                   Click Marco&apos;s face above (or press <strong className="text-zinc-200">OK / Joystick</strong>) to boop him — mirrored live from Marco&apos;s screen!
@@ -634,6 +673,192 @@ export function App() {
                 {savedBanner ? "Synced to Marco!" : "Save & Sync to Marco"}
               </button>
             </div>
+
+            {/* Dedicated Programmable Volume Knob Press (KY-040 SW) Card */}
+            {(() => {
+              const isKnobRec = recordingIdx === -1;
+              return (
+                <div
+                  className={`p-4 rounded-xl border bg-zinc-900/75 transition-colors space-y-2.5 ${
+                    isKnobRec ? "border-rose-500 shadow-[0_0_12px_rgb(244_63_94/0.25)]" : "border-sky-500/35"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded-md bg-sky-500/20 border border-sky-500/40 text-sky-300 text-xs font-bold">
+                        Volume Knob Press
+                      </span>
+                      <input
+                        value={draftKnobAction.label}
+                        onChange={(e) =>
+                          setDraftKnobAction((prev) => ({ ...prev, label: e.target.value.slice(0, 14) }))
+                        }
+                        placeholder="Toast label..."
+                        className="w-36 px-2.5 py-1 rounded-lg border border-zinc-800 bg-zinc-950 text-xs font-medium text-zinc-100 focus:outline-none focus:border-sky-500"
+                      />
+                      <span className="text-[11px] text-zinc-500 hidden sm:inline">
+                        Pressing the rotary knob runs this action (default: Play / Pause)
+                      </span>
+                    </div>
+                    <button
+                      onClick={() => invoke("test_macro", { slot: draftKnobAction })}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-800 bg-zinc-950 hover:border-sky-500/50 text-[11px] font-medium text-zinc-300 hover:text-sky-300 transition-colors cursor-pointer"
+                    >
+                      <Play className="w-3 h-3" /> Test
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={draftKnobAction.kind}
+                      onChange={(e) => {
+                        if (isKnobRec) {
+                          setRecordingIdx(null);
+                          setRecMods(new Set());
+                        }
+                        const nextKind = e.target.value as MacroKind;
+                        setDraftKnobAction((prev) => ({
+                          ...prev,
+                          kind: nextKind,
+                          value: nextKind === "media" ? "play_pause" : prev.kind === "media" ? "" : prev.value,
+                        }));
+                      }}
+                      className="px-2 py-1.5 rounded-lg border border-zinc-800 bg-zinc-950 text-xs text-zinc-200 focus:outline-none focus:border-sky-500 shrink-0"
+                    >
+                      <option value="media">Media</option>
+                      <option value="hotkey">Hotkey</option>
+                      <option value="app">Launch App</option>
+                      <option value="url">Open URL</option>
+                    </select>
+
+                    {draftKnobAction.kind === "media" ? (
+                      <select
+                        value={draftKnobAction.value || "play_pause"}
+                        onChange={(e) =>
+                          setDraftKnobAction((prev) => ({ ...prev, value: e.target.value }))
+                        }
+                        className="flex-1 px-2.5 py-1.5 rounded-lg border border-zinc-800 bg-zinc-950 text-xs text-zinc-200 focus:outline-none focus:border-sky-500"
+                      >
+                        <option value="play_pause">Play / Pause</option>
+                        <option value="mute">Mute Audio</option>
+                        <option value="next">Next Track / Video</option>
+                        <option value="prev">Previous Track / Video</option>
+                        <option value="vol_up">Volume Up (+4%)</option>
+                        <option value="vol_down">Volume Down (-4%)</option>
+                      </select>
+                    ) : (
+                      <input
+                        value={
+                          isKnobRec
+                            ? `${[...recMods].join("+")}${recMods.size ? "+" : ""}[press key...]`
+                            : draftKnobAction.value
+                        }
+                        readOnly={isKnobRec}
+                        onChange={(e) =>
+                          setDraftKnobAction((prev) => ({ ...prev, value: e.target.value }))
+                        }
+                        placeholder={
+                          draftKnobAction.kind === "hotkey"
+                            ? "Click Record or choose preset"
+                            : draftKnobAction.kind === "app"
+                              ? "Click Pick App to choose"
+                              : "https://youtube.com"
+                        }
+                        className={`flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border bg-zinc-950 text-xs font-mono focus:outline-none ${
+                          isKnobRec
+                            ? "border-rose-500 text-rose-400"
+                            : "border-zinc-800 text-zinc-200 focus:border-sky-500"
+                        }`}
+                      />
+                    )}
+
+                    {draftKnobAction.kind === "hotkey" && (
+                      <>
+                        <button
+                          onClick={() => {
+                            if (isKnobRec) {
+                              setRecordingIdx(null);
+                              setRecMods(new Set());
+                            } else {
+                              setRecMods(new Set());
+                              setRecordingIdx(-1);
+                            }
+                          }}
+                          title="Record keyboard shortcut"
+                          className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
+                            isKnobRec
+                              ? "border-rose-500 bg-rose-500/20 text-rose-300"
+                              : "border-zinc-700 bg-zinc-950 hover:border-sky-500 text-zinc-200 hover:text-sky-300"
+                          }`}
+                        >
+                          <Keyboard className="w-3.5 h-3.5" />
+                          {isKnobRec ? "Stop" : "Record"}
+                        </button>
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            const found = HOTKEY_PRESETS.find((p) => p.keys === e.target.value);
+                            if (found) {
+                              setDraftKnobAction((prev) => ({
+                                ...prev,
+                                value: found.keys,
+                                label: found.label.slice(0, 14),
+                              }));
+                            }
+                          }}
+                          title="Pick a common Windows/Discord shortcut"
+                          className="w-20 px-1.5 py-1.5 rounded-lg border border-zinc-800 bg-zinc-950 text-[11px] text-zinc-400 hover:text-zinc-200 focus:outline-none cursor-pointer shrink-0"
+                        >
+                          <option value="" disabled>Presets</option>
+                          {HOTKEY_PRESETS.map((p) => (
+                            <option key={p.keys} value={p.keys}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </>
+                    )}
+
+                    {draftKnobAction.kind === "app" && (
+                      <button
+                        onClick={() => setAppPickerIdx(-1)}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-950 hover:border-sky-500 text-xs font-semibold text-zinc-200 hover:text-sky-300 transition-colors cursor-pointer shrink-0"
+                      >
+                        <AppWindow className="w-3.5 h-3.5" />
+                        Pick App
+                      </button>
+                    )}
+                  </div>
+
+                  {isKnobRec && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-zinc-800/80">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] text-zinc-400 mr-1">Modifiers:</span>
+                        {MOD_KEYS.map((m) => {
+                          const active = recMods.has(m.id);
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => toggleRecMod(m.id)}
+                              className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold transition-colors cursor-pointer ${
+                                active
+                                  ? "border-sky-500 bg-sky-500/20 text-sky-300"
+                                  : "border-zinc-700 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <span className="text-[10px] text-zinc-500">Tap final key · Esc cancels</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {draftMacros.map((slot, idx) => {
@@ -1324,6 +1549,26 @@ export function App() {
           }}
           autoStart={autoStart}
           autoStartError={autoStartError}
+          transport={state.transport}
+          wifiIp={state.wifi_ip}
+          wifiSsid={state.wifi_ssid}
+          wifiRssi={state.wifi_rssi}
+          wifiSsids={state.wifi_ssids}
+          wifiPaired={state.wifi_paired}
+          onPairWifi={async (ssid, password) => {
+            const msg = await invoke<string>("pair_marco_wifi", { ssid, password });
+            const freshCfg = await invoke<MarcoConfig>("get_config");
+            setConfig((prev) => ({ ...prev, wifi: { ...DEFAULT_CONFIG.wifi, ...(freshCfg.wifi || {}) } }));
+            return msg;
+          }}
+          onRemoveWifi={async (ssid) => {
+            await invoke("remove_marco_wifi", { ssid });
+          }}
+          onUnpairWifi={async () => {
+            await invoke("unpair_marco_wifi");
+            const freshCfg = await invoke<MarcoConfig>("get_config");
+            setConfig((prev) => ({ ...prev, wifi: { ...DEFAULT_CONFIG.wifi, ...(freshCfg.wifi || {}) } }));
+          }}
           pawnioInstalled={state.pawnio_installed}
           ytBridgeConnected={state.yt_bridge_connected}
           gpuTemp={state.gtmp}

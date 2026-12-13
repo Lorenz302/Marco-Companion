@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -54,6 +55,12 @@ pub struct LiveState {
     pub fs_total: u32,
     pub yt_bridge_connected: bool,
     pub fw_ver: String,
+    pub transport: String,
+    pub wifi_ip: String,
+    pub wifi_ssid: String,
+    pub wifi_rssi: i32,
+    pub wifi_ssids: Vec<String>,
+    pub wifi_paired: bool,
 }
 
 impl Default for LiveState {
@@ -78,6 +85,12 @@ impl Default for LiveState {
             fs_total: 0,
             yt_bridge_connected: false,
             fw_ver: "".into(),
+            transport: "none".into(),
+            wifi_ip: "".into(),
+            wifi_ssid: "".into(),
+            wifi_rssi: 0,
+            wifi_ssids: Vec::new(),
+            wifi_paired: false,
         }
     }
 }
@@ -138,6 +151,7 @@ pub struct SharedApp {
     pub pending_tx: Mutex<VecDeque<String>>,
     pub gif_upload: Mutex<Option<GifUploadJob>>,
     pub ota_upload: Mutex<Option<OtaUploadJob>>,
+    pub discovered_marco: Mutex<Option<(String, String, Instant)>>, // (device_id, ip, seen_at)
     pub yt_bridge: yt_bridge::YtBridge,
     pub sync_macros: AtomicBool,
     pub sync_theme: AtomicBool,
@@ -230,8 +244,146 @@ fn build_fonts_packet(cfg: &MarcoConfig) -> String {
     )
 }
 
+const MARCO_TCP_PORT: u16 = 38420;
+const MARCO_UDP_PORT: u16 = 38421;
+
+enum MarcoLink {
+    Serial {
+        writer: Box<dyn serialport::SerialPort>,
+        reader: BufReader<Box<dyn serialport::SerialPort>>,
+        port_name: String,
+    },
+    Tcp {
+        writer: TcpStream,
+        reader: BufReader<TcpStream>,
+        ip: String,
+    },
+}
+
+impl MarcoLink {
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            MarcoLink::Serial { writer, .. } => writer.write_all(buf),
+            MarcoLink::Tcp { writer, .. } => writer.write_all(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            MarcoLink::Serial { writer, .. } => writer.flush(),
+            MarcoLink::Tcp { writer, .. } => writer.flush(),
+        }
+    }
+
+    fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+        match self {
+            MarcoLink::Serial { reader, .. } => reader.read_line(buf),
+            MarcoLink::Tcp { reader, .. } => reader.read_line(buf),
+        }
+    }
+
+    fn is_wifi(&self) -> bool {
+        matches!(self, MarcoLink::Tcp { .. })
+    }
+
+    fn label(&self) -> String {
+        match self {
+            MarcoLink::Serial { port_name, .. } => port_name.clone(),
+            MarcoLink::Tcp { ip, .. } => format!("Wi-Fi ({})", ip),
+        }
+    }
+}
+
+fn generate_pair_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let mut s1 = nanos ^ (pid << 48) ^ 0x9E37_79B9_7F4A_7C15_u128;
+    s1 = s1.wrapping_mul(0xBF58_476D_1CE4_E5B9_u128) ^ (s1 >> 31);
+    let mut s2 = (nanos.wrapping_add(0xD1B5_4A32_D192_ED03)) ^ (pid.wrapping_mul(0x94D0_49BB_1331_11EB));
+    s2 = s2.wrapping_mul(0x94D0_49BB_1331_11EB_u128) ^ (s2 >> 27);
+    format!("{:016x}{:016x}", (s1 as u64), (s2 as u64))
+}
+
+fn start_udp_discovery_listener(shared: Arc<SharedApp>) {
+    thread::spawn(move || {
+        let Ok(sock) = UdpSocket::bind(("0.0.0.0", MARCO_UDP_PORT)) else {
+            return;
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(800)));
+        let mut buf = [0u8; 512];
+        while !shared.shutdown_requested.load(Ordering::Relaxed) {
+            if let Ok((n, src)) = sock.recv_from(&mut buf) {
+                if let Ok(text) = std::str::from_utf8(&buf[..n]) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+                        if let Some(id) = val.get("marco_id").and_then(|v| v.as_str()) {
+                            let ip = val
+                                .get("ip")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| src.ip().to_string());
+                            if let Ok(mut guard) = shared.discovered_marco.lock() {
+                                *guard = Some((id.to_string(), ip, Instant::now()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn connect_marco_wifi(ip: &str, token: &str) -> Result<MarcoLink, String> {
+    let addr: SocketAddr = format!("{}:{}", ip, MARCO_TCP_PORT)
+        .parse()
+        .map_err(|e| format!("Invalid IP '{}': {}", ip, e))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1800))
+        .map_err(|e| format!("Wi-Fi connect to {} failed: {}", ip, e))?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+
+    let auth_pkt = format!("{}\n", json!({ "auth": token }));
+    stream
+        .write_all(auth_pkt.as_bytes())
+        .map_err(|e| format!("Wi-Fi auth write failed: {}", e))?;
+    let _ = stream.flush();
+
+    let read_stream = stream
+        .try_clone()
+        .map_err(|e| format!("Wi-Fi stream clone failed: {}", e))?;
+    let mut reader = BufReader::new(read_stream);
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(n) if n > 0 => {
+            let val: serde_json::Value = serde_json::from_str(line.trim())
+                .map_err(|_| "Invalid auth response from Marco".to_string())?;
+            if val.get("auth_ok").and_then(|v| v.as_bool()) == Some(true) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(45)));
+                let _ = reader.get_mut().set_read_timeout(Some(Duration::from_millis(45)));
+                Ok(MarcoLink::Tcp {
+                    writer: stream,
+                    reader,
+                    ip: ip.to_string(),
+                })
+            } else {
+                let err = val
+                    .get("err")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Marco rejected pairing token");
+                Err(err.to_string())
+            }
+        }
+        Ok(_) => Err("Marco closed Wi-Fi connection during auth".into()),
+        Err(e) => Err(format!("Wi-Fi auth timed out: {}", e)),
+    }
+}
+
 fn sync_media_bitmap_if_needed(
-    port: &mut Box<dyn serialport::SerialPort>,
+    port: &mut MarcoLink,
     title: &str,
     artist: &str,
     font_level: u8,
@@ -311,39 +463,102 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
             let cfg_snap = shared.config.lock().unwrap().clone();
             let port_name = cfg_snap.port.clone();
             let baud = cfg_snap.baud;
+            let conn_mode = cfg_snap.wifi.connection_mode.to_lowercase();
 
             {
                 let mut st = shared.state.lock().unwrap();
                 st.port = port_name.clone();
                 st.connected = false;
+                st.transport = "none".into();
+                st.wifi_paired = cfg_snap.wifi.paired;
+                if !cfg_snap.wifi.device_ip.is_empty() && st.wifi_ip.is_empty() {
+                    st.wifi_ip = cfg_snap.wifi.device_ip.clone();
+                }
                 let _ = app.emit("marco-state", st.clone());
             }
 
-            shared.push_log(&app, format!("Connecting to Marco on {} @ {}...", port_name, baud));
+            let mut link_res: Result<MarcoLink, String> = Err("Not connected".into());
 
-            match serialport::new(&port_name, baud)
-                .timeout(Duration::from_millis(40))
-                .open()
-            {
+            // 1. Try USB Serial first if mode is "auto" or "usb"
+            if conn_mode != "wifi" {
+                match serialport::new(&port_name, baud)
+                    .timeout(Duration::from_millis(40))
+                    .open()
+                {
+                    Ok(mut sp) => {
+                        let _ = sp.write_data_terminal_ready(false);
+                        let _ = sp.write_request_to_send(false);
+                        thread::sleep(Duration::from_millis(300));
+                        if let Ok(read_sp) = sp.try_clone() {
+                            link_res = Ok(MarcoLink::Serial {
+                                writer: sp,
+                                reader: BufReader::new(read_sp),
+                                port_name: port_name.clone(),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if conn_mode == "usb" || !cfg_snap.wifi.paired {
+                            link_res = Err(format!("Waiting for {} ({})...", port_name, e));
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback to Wi-Fi TCP if USB unavailable (or mode == "wifi") and paired
+            if link_res.is_err() && conn_mode != "usb" && cfg_snap.wifi.paired && !cfg_snap.wifi.pair_token.is_empty() {
+                let mut candidate_ips: Vec<String> = Vec::new();
+                if let Ok(guard) = shared.discovered_marco.lock() {
+                    if let Some((disc_id, disc_ip, seen)) = guard.as_ref() {
+                        let id_match = cfg_snap.wifi.device_id.is_empty() || disc_id == &cfg_snap.wifi.device_id;
+                        if id_match && seen.elapsed() < Duration::from_secs(30) && !disc_ip.is_empty() {
+                            candidate_ips.push(disc_ip.clone());
+                        }
+                    }
+                }
+                if !cfg_snap.wifi.device_ip.is_empty() && !candidate_ips.contains(&cfg_snap.wifi.device_ip) {
+                    candidate_ips.push(cfg_snap.wifi.device_ip.clone());
+                }
+
+                if candidate_ips.is_empty() {
+                    link_res = Err("Waiting for paired Marco on Wi-Fi (listening for LAN beacon)...".into());
+                } else {
+                    for ip in candidate_ips {
+                        match connect_marco_wifi(&ip, &cfg_snap.wifi.pair_token) {
+                            Ok(tcp_link) => {
+                                if ip != cfg_snap.wifi.device_ip {
+                                    let mut c = shared.config.lock().unwrap();
+                                    c.wifi.device_ip = ip.clone();
+                                    let _ = config::save_config(&c);
+                                }
+                                link_res = Ok(tcp_link);
+                                break;
+                            }
+                            Err(e) => {
+                                link_res = Err(e);
+                            }
+                        }
+                    }
+                }
+            }
+
+            match link_res {
                 Ok(mut port) => {
-                    let _ = port.write_data_terminal_ready(false);
-                    let _ = port.write_request_to_send(false);
-                    thread::sleep(Duration::from_millis(300));
+                    let is_wifi = port.is_wifi();
+                    let link_label = port.label();
 
-                    let Ok(read_port) = port.try_clone() else {
-                        thread::sleep(Duration::from_secs(2));
-                        continue;
-                    };
-                    let mut reader = BufReader::new(read_port);
-
-                    shared.push_log(&app, format!("Connected to Marco on {}!", port_name));
+                    shared.push_log(&app, format!("Connected to Marco on {}!", link_label));
                     {
                         let mut st = shared.state.lock().unwrap();
                         st.connected = true;
+                        st.transport = if is_wifi { "wifi".into() } else { "usb".into() };
+                        if let MarcoLink::Tcp { ref ip, .. } = port {
+                            st.wifi_ip = ip.clone();
+                        }
                         let _ = app.emit("marco-state", st.clone());
                     }
 
-                    // Initial sync: macros + theme + fonts + buzzer + gif list
+                    // Initial sync: macros + theme + fonts + buzzer + joystick + gif list + fw + wifi info
                     let cfg_now = shared.config.lock().unwrap().clone();
                     let _ = port.write_all(build_macros_packet(&cfg_now).as_bytes());
                     let _ = port.write_all(build_theme_packet(&cfg_now).as_bytes());
@@ -352,6 +567,8 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                     let _ = port.write_all(build_joystick_packet(&cfg_now).as_bytes());
                     let _ = port.write_all(b"{\"gif_ls\":true}\n");
                     let _ = port.write_all(b"{\"fw_ver\":1}\n");
+                    let _ = port.write_all(b"{\"wifi_info\":true}\n");
+                    let _ = port.flush();
 
                     let mut last_send = Instant::now() - Duration::from_secs(2);
                     let mut fast_sync_due: Option<Instant> = None;
@@ -500,10 +717,15 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                         }
 
                         if !gif_uploading_now {
+                            let mut flushed = false;
                             while let Some(pkt) = shared.pending_tx.lock().unwrap().pop_front() {
                                 if port.write_all(pkt.as_bytes()).is_err() {
                                     break;
                                 }
+                                flushed = true;
+                            }
+                            if flushed {
+                                let _ = port.flush();
                             }
                         }
 
@@ -577,12 +799,57 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                         }
 
                         line_buf.clear();
-                        match reader.read_line(&mut line_buf) {
+                        match port.read_line(&mut line_buf) {
                             Ok(n) if n > 0 => {
                                 let trimmed = line_buf.trim();
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
                                     if let Some(log_msg) = val.get("log").and_then(|l| l.as_str()) {
                                         shared.push_log(&app, log_msg.to_string());
+                                    } else if let Some(wi) = val.get("wifi_info").and_then(|w| w.as_object()) {
+                                        let paired = wi.get("paired").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let ip = wi.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        let ssid = wi.get("ssid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        let rssi = wi.get("rssi").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                        let dev_id = wi.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        let ssids: Vec<String> = wi
+                                            .get("ssids")
+                                            .and_then(|v| v.as_array())
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|s| s.as_str().map(|x| x.to_string()))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+
+                                        // Persist discovered IP & device ID in config.json for instant wireless reconnect
+                                        {
+                                            let mut cfg = shared.config.lock().unwrap();
+                                            let mut dirty = false;
+                                            if !ip.is_empty() && cfg.wifi.device_ip != ip {
+                                                cfg.wifi.device_ip = ip.clone();
+                                                dirty = true;
+                                            }
+                                            if !dev_id.is_empty() && cfg.wifi.device_id != dev_id {
+                                                cfg.wifi.device_id = dev_id.clone();
+                                                dirty = true;
+                                            }
+                                            if dirty {
+                                                let _ = config::save_config(&cfg);
+                                            }
+                                        }
+
+                                        let mut st = shared.state.lock().unwrap();
+                                        st.wifi_paired = paired;
+                                        if !ip.is_empty() {
+                                            st.wifi_ip = ip.clone();
+                                        }
+                                        st.wifi_ssid = ssid.clone();
+                                        st.wifi_rssi = rssi;
+                                        st.wifi_ssids = ssids;
+                                        let _ = app.emit("marco-state", st.clone());
+                                        if !ip.is_empty() && !ssid.is_empty() {
+                                            shared.push_log(&app, format!("Marco Wi-Fi connected: {} ({}, {} dBm)", ssid, ip, rssi));
+                                        }
                                     } else if let Some(fw) = val.get("fw").and_then(|f| f.as_str()) {
                                         let mut st = shared.state.lock().unwrap();
                                         st.fw_ver = fw.to_string();
@@ -736,6 +1003,47 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                                                     let _ = app.emit("marco-state", st.clone());
                                                 }
                                             }
+                                            "KNOB_SW" => {
+                                                let (knob_slot, allow_yt) = {
+                                                    let cfg = shared.config.lock().unwrap();
+                                                    (cfg.knob_action.clone(), cfg.youtube_focus_fallback)
+                                                };
+                                                let is_media = knob_slot.kind.eq_ignore_ascii_case("media");
+                                                let act_low = knob_slot.value.trim().to_lowercase();
+                                                let (msg, vol_opt) = run_macro_slot(&shared, &knob_slot, allow_yt);
+                                                shared.push_log(&app, format!("Knob Press ({}): {}", knob_slot.label, msg));
+                                                if is_media {
+                                                    fast_sync_due = Some(Instant::now() + Duration::from_millis(240));
+                                                }
+                                                if is_media && act_low == "mute" {
+                                                    if let Some(pkt) = build_mute_state_packet("mute") {
+                                                        let _ = port.write_all(pkt.as_bytes());
+                                                    }
+                                                } else if let Some(v) = vol_opt {
+                                                    let _ = port.write_all(format!("{}\n", json!({"vol_toast": v})).as_bytes());
+                                                    let mut st = shared.state.lock().unwrap();
+                                                    st.vol = v;
+                                                    let _ = app.emit("marco-state", st.clone());
+                                                } else if is_media && act_low == "play_pause" {
+                                                    let toast = if !media_cache.title.is_empty() {
+                                                        if media_cache.playing {
+                                                            "Media: Paused"
+                                                        } else {
+                                                            "Media: Playing"
+                                                        }
+                                                    } else {
+                                                        "Play / Pause"
+                                                    };
+                                                    let _ = port.write_all(format!("{}\n", json!({"toast": toast})).as_bytes());
+                                                } else {
+                                                    let lbl = if knob_slot.label.trim().is_empty() {
+                                                        "Knob Macro".to_string()
+                                                    } else {
+                                                        format!("Knob: {}", knob_slot.label.trim())
+                                                    };
+                                                    let _ = port.write_all(format!("{}\n", json!({"toast": lbl})).as_bytes());
+                                                }
+                                            }
                                             "SET_VOL" => {
                                                 let v = val.get("vol").and_then(|x| x.as_i64()).unwrap_or(50) as i32;
                                                 let applied = win_actions::set_master_volume(v);
@@ -755,10 +1063,20 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                                     }
                                 }
                             }
-                            Ok(_) => {}
-                            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                            Ok(_) => {
+                                if is_wifi {
+                                    shared.push_log(&app, "Wi-Fi connection closed by Marco -> reconnecting...".into());
+                                    break;
+                                }
+                            }
+                            Err(ref e)
+                                if e.kind() == std::io::ErrorKind::TimedOut
+                                    || e.kind() == std::io::ErrorKind::WouldBlock => {}
                             Err(e) => {
-                                shared.push_log(&app, format!("Serial lost: {}", e));
+                                shared.push_log(
+                                    &app,
+                                    format!("{} lost: {}", if is_wifi { "Wi-Fi" } else { "Serial" }, e),
+                                );
                                 break;
                             }
                         }
@@ -846,11 +1164,11 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                     }
                 }
                 Err(e) => {
-                    shared.push_log(&app, format!("Waiting for {} ({})...", port_name, e));
+                    shared.push_log(&app, e);
                 }
             }
 
-            // Auto-cancel any half-finished GIF or OTA upload on serial disconnect!
+            // Auto-cancel any half-finished GIF or OTA upload on disconnect!
             if let Some(aborted) = shared.ota_upload.lock().unwrap().take() {
                 let _ = app.emit("marco-ota-progress", OtaProgressEvent {
                     name: aborted.name,
@@ -871,6 +1189,7 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
             {
                 let mut st = shared.state.lock().unwrap();
                 st.connected = false;
+                st.transport = "none".into();
                 st.face_pose = 0;
                 st.face_boop = 0;
                 let _ = app.emit("marco-state", st.clone());
@@ -903,7 +1222,7 @@ fn save_config(cfg: MarcoConfig, shared: State<Arc<SharedApp>>) -> Result<(), St
     config::save_config(&cfg)?;
     *shared.config.lock().unwrap() = cfg.clone();
 
-    if cfg.port != old.port {
+    if cfg.port != old.port || cfg.wifi.connection_mode != old.wifi.connection_mode {
         shared.reconnect_requested.store(true, Ordering::Relaxed);
     } else {
         if cfg.macros != old.macros {
@@ -994,9 +1313,17 @@ fn test_macro(slot: MacroSlot, app: AppHandle, shared: State<Arc<SharedApp>>) ->
     let allow_yt = shared.config.lock().unwrap().youtube_focus_fallback;
     let is_media = slot.kind.eq_ignore_ascii_case("media");
     let (msg, vol_opt) = run_macro_slot(&shared, &slot, allow_yt);
-    shared.push_log(&app, format!("Test Slot #{}: {}", slot.slot, msg));
+    let prefix = if slot.slot == 0 {
+        "Test Knob Press".to_string()
+    } else {
+        format!("Test Slot #{}", slot.slot)
+    };
+    shared.push_log(&app, format!("{}: {}", prefix, msg));
     if is_media {
         shared.fast_media_sync.store(true, Ordering::Relaxed);
+        if let Some(pkt) = build_mute_state_packet(&slot.value) {
+            shared.queue_json(pkt);
+        }
     }
     if let Some(v) = vol_opt {
         shared.queue_json(format!("{}\n", json!({"vol_toast": v})));
@@ -1065,7 +1392,7 @@ async fn pick_and_upload_gif(
         (st.connected, st.fs_used, st.fs_total, st.gif_list.clone())
     };
     if !is_conn {
-        return Err("Connect Marco on USB first before uploading a GIF.".into());
+        return Err("Connect Marco (USB or Wi-Fi) first before uploading a GIF.".into());
     }
     if shared.gif_upload.lock().unwrap().is_some() {
         return Err("Another GIF upload is already in progress. Cancel it first.".into());
@@ -1158,8 +1485,12 @@ fn refresh_gifs(shared: State<Arc<SharedApp>>) {
 
 #[tauri::command]
 fn pick_and_start_ota(app: AppHandle, shared: State<Arc<SharedApp>>) -> Result<String, String> {
-    if !shared.state.lock().unwrap().connected {
-        return Err("Connect Marco on USB first before flashing firmware.".into());
+    let (is_conn, transport) = {
+        let st = shared.state.lock().unwrap();
+        (st.connected, st.transport.clone())
+    };
+    if !is_conn {
+        return Err("Connect Marco (USB or Wi-Fi) first before flashing firmware.".into());
     }
     if shared.ota_upload.lock().unwrap().is_some() {
         return Err("A firmware update is already in progress.".into());
@@ -1221,7 +1552,91 @@ fn pick_and_start_ota(app: AppHandle, shared: State<Arc<SharedApp>>) -> Result<S
         last_tx: Instant::now(),
     });
 
-    Ok(format!("Flashing {} ({} KB) over USB — zero BOOT+RST needed!", name, kb))
+    let via = if transport == "wifi" { "Wi-Fi" } else { "USB" };
+    Ok(format!("Flashing {} ({} KB) over {} — zero BOOT+RST needed!", name, kb, via))
+}
+
+#[tauri::command]
+fn pair_marco_wifi(
+    ssid: String,
+    password: String,
+    app: AppHandle,
+    shared: State<Arc<SharedApp>>,
+) -> Result<String, String> {
+    let ssid_trim = ssid.trim().to_string();
+    if ssid_trim.is_empty() {
+        return Err("Enter your 2.4 GHz Wi-Fi network name (SSID).".into());
+    }
+    if !shared.state.lock().unwrap().connected {
+        return Err("Connect Marco (via USB first, or an already-paired Wi-Fi) to add a Wi-Fi network.".into());
+    }
+
+    let token = {
+        let mut cfg = shared.config.lock().unwrap();
+        if cfg.wifi.pair_token.is_empty() {
+            cfg.wifi.pair_token = generate_pair_token();
+        }
+        cfg.wifi.paired = true;
+        config::save_config(&cfg)?;
+        cfg.wifi.pair_token.clone()
+    };
+
+    let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "MarcoPC".into());
+    let pkt = format!(
+        "{}\n",
+        json!({
+            "wifi_pair": {
+                "ssid": ssid_trim,
+                "pass": password,
+                "token": token,
+                "pc": pc_name
+            }
+        })
+    );
+    shared.queue_json(pkt);
+    shared.push_log(&app, format!("Sent Wi-Fi pairing credentials for '{}' to Marco...", ssid_trim));
+    Ok(format!("Pairing '{}' to this PC — Marco is connecting to Wi-Fi...", ssid_trim))
+}
+
+#[tauri::command]
+fn remove_marco_wifi(ssid: String, app: AppHandle, shared: State<Arc<SharedApp>>) -> Result<(), String> {
+    if !shared.state.lock().unwrap().connected {
+        return Err("Connect Marco first to remove a saved Wi-Fi network.".into());
+    }
+    shared.queue_json(format!("{}\n", json!({ "wifi_del": ssid })));
+    shared.push_log(&app, format!("Removed saved Wi-Fi '{}' from Marco.", ssid));
+    Ok(())
+}
+
+#[tauri::command]
+fn unpair_marco_wifi(app: AppHandle, shared: State<Arc<SharedApp>>) -> Result<(), String> {
+    if shared.state.lock().unwrap().connected {
+        shared.queue_json("{\"wifi_unpair\":true}\n".into());
+    }
+    {
+        let mut cfg = shared.config.lock().unwrap();
+        cfg.wifi.paired = false;
+        cfg.wifi.pair_token.clear();
+        cfg.wifi.device_ip.clear();
+        cfg.wifi.device_id.clear();
+        config::save_config(&cfg)?;
+    }
+    {
+        let mut st = shared.state.lock().unwrap();
+        st.wifi_paired = false;
+        st.wifi_ip.clear();
+        st.wifi_ssid.clear();
+        st.wifi_rssi = 0;
+        st.wifi_ssids.clear();
+        let _ = app.emit("marco-state", st.clone());
+    }
+    shared.push_log(&app, "Unpaired Marco Wi-Fi & cleared saved networks.".into());
+    Ok(())
+}
+
+#[tauri::command]
+fn refresh_wifi_info(shared: State<Arc<SharedApp>>) {
+    shared.queue_json("{\"wifi_info\":true}\n".into());
 }
 
 #[tauri::command]
@@ -1361,6 +1776,7 @@ pub fn run() {
         pending_tx: Mutex::new(VecDeque::new()),
         gif_upload: Mutex::new(None),
         ota_upload: Mutex::new(None),
+        discovered_marco: Mutex::new(None),
         yt_bridge: yt_bridge::YtBridge::start(),
         sync_macros: AtomicBool::new(false),
         sync_theme: AtomicBool::new(false),
@@ -1402,6 +1818,10 @@ pub fn run() {
             refresh_gifs,
             pick_and_start_ota,
             cancel_ota_upload,
+            pair_marco_wifi,
+            remove_marco_wifi,
+            unpair_marco_wifi,
+            refresh_wifi_info,
             open_extension_folder,
             install_pawnio_driver
         ])
@@ -1410,6 +1830,7 @@ pub fn run() {
             if let Some(msg) = config::migrate_auto_start_if_needed() {
                 shared_setup.push_log(&handle, msg);
             }
+            start_udp_discovery_listener(Arc::clone(&shared_setup));
             start_serial_worker(Arc::clone(&shared_setup), handle.clone());
 
             // Part A Fix #5: Explicitly push 48x48 ICON_BIG + 16x16 ICON_SMALL via Win32 WM_SETICON

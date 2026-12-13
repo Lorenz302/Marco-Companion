@@ -27,6 +27,16 @@ export interface JoystickCfg {
   invert_y: boolean; // then flip up/down
 }
 
+export type ConnectionMode = "auto" | "usb" | "wifi";
+
+export interface WifiCfg {
+  connection_mode: ConnectionMode;
+  paired: boolean;
+  pair_token: string;
+  device_ip: string;
+  device_id: string;
+}
+
 export interface MarcoConfig {
   port: string;
   baud: number;
@@ -39,6 +49,8 @@ export interface MarcoConfig {
   youtube_focus_fallback: boolean;
   fonts: MarcoFonts;
   joystick: JoystickCfg;
+  wifi: WifiCfg;
+  knob_action: MacroSlot;
   macros: MacroSlot[];
 }
 
@@ -74,6 +86,12 @@ export interface LiveState {
   fs_total: number;
   yt_bridge_connected: boolean;
   fw_ver: string;
+  transport: "none" | "usb" | "wifi";
+  wifi_ip: string;
+  wifi_ssid: string;
+  wifi_rssi: number;
+  wifi_ssids: string[];
+  wifi_paired: boolean;
 }
 
 export interface GifProgressEvent {

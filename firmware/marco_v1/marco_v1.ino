@@ -1,4 +1,11 @@
-// Marco — Pre-Milestone 5 (v1.16): Joystick Orientation Settings + Mute Toast Fix
+// Marco — v1.18: Wireless Mode (Wi-Fi TCP + UDP Discovery + Multi-SSID NVS + Pair-to-PC + Wi-Fi OTA!)
+// v1.18:
+//   - Full Wireless Mode over 2.4 GHz Wi-Fi (TCP port 38420 + UDP LAN discovery port 38421)
+//   - "Pair to This PC" token auth (rejects unauthorized LAN clients) + up to 8 saved Wi-Fi networks in NVS
+//   - Seamless USB <-> Wi-Fi transport switching & Wi-Fi OTA firmware updates (identical protocol to USB!)
+// v1.17:
+//   - KY-040 push-button (SW on P5) emits {"cmd":"KNOB_SW"} so Marco Companion runs any bound macro (default: Play/Pause!)
+//   - Generic {"toast":"..."} command from Companion for clean, readable status toasts
 // v1.16:
 //   - Joystick Swap X/Y + Invert X + Invert Y (set from Marco Companion, saved in ESP32 NVS so it survives reboots & off-grid use)
 //   - {"mute_state":bool} from Companion -> "Audio: MUTED / ON" toast (no more fake volume popup after knob press)
@@ -8,6 +15,9 @@
 //   - Keeps: PC-Rendered Unicode/JP Media Bitmap, RAM 80% RGB Threshold, Smooth Synced RGB, P4 Buzzer, 4KB UART RX Buffer, Full-Screen GIFs, Live Face Mirror, 10 Macros, 28 Chibi Faces
 
 #include <Arduino.h>
+#include <stdarg.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
 #include <TFT_eSPI.h>
 #include <IRremote.hpp>
 #include <ArduinoJson.h>
@@ -17,7 +27,7 @@
 #include <Preferences.h>
 using fs::File;
 
-constexpr const char* MARCO_FW_VER = "v1.16";
+constexpr const char* MARCO_FW_VER = "v1.20";
 
 enum FacePose {
   POSE_SLEEP = 0, POSE_SWEAT, POSE_VIBING, POSE_RAGE, POSE_SLEEPY_STIR,
@@ -404,6 +414,68 @@ void updateSfx(unsigned long now) {
   }
 }
 
+// ============================================================================
+// v1.18: Wireless Mode (Multi-SSID NVS + Token Auth TCP + UDP LAN Discovery)
+// ============================================================================
+constexpr int MAX_WIFI_NETS = 8;
+constexpr uint16_t MARCO_TCP_PORT = 38420;
+constexpr uint16_t MARCO_UDP_PORT = 38421;
+
+struct WifiCred {
+  String ssid;
+  String pass;
+};
+
+WifiCred wifiNets[MAX_WIFI_NETS];
+int wifiNetCount = 0;
+int wifiLastIdx = 0;
+int wifiTryIdx = 0;
+String pairToken = "";
+String pairedPcName = "";
+String marcoDeviceId = "";
+
+WiFiServer wifiServer(MARCO_TCP_PORT);
+WiFiClient wifiClient;
+WiFiUDP wifiUdp;
+bool wifiServerStarted = false;
+bool wifiClientAuthed = false;
+unsigned long wifiClientAuthDeadline = 0;
+bool activeLinkIsWifi = false;
+bool wifiWasConnected = false;
+unsigned long wifiAttemptStartMs = 0;
+unsigned long lastUdpBeaconMs = 0;
+String wifiBuf;
+
+void sendJsonLine(const String& line) {
+  if (activeLinkIsWifi && wifiClient && wifiClient.connected() && wifiClientAuthed) {
+    wifiClient.print(line);
+    wifiClient.print('\n');
+  } else {
+    Serial.println(line);
+  }
+}
+
+void sendJsonf(const char* fmt, ...) {
+  char buf[384];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (activeLinkIsWifi && wifiClient && wifiClient.connected() && wifiClientAuthed) {
+    wifiClient.print(buf);
+  } else {
+    Serial.print(buf);
+  }
+}
+
+void flushActiveTransport() {
+  if (activeLinkIsWifi && wifiClient && wifiClient.connected()) {
+    wifiClient.flush();
+  } else {
+    Serial.flush();
+  }
+}
+
 void drawPageContent();
 void showVolumeOverlay(int pct);
 void showToast(const String& msg, unsigned long durationMs = 1800);
@@ -454,19 +526,22 @@ void updateVolumeEncoder(unsigned long now) {
 
     if (detent != 0) {
       lastEncTxMs = now;
-      Serial.printf("{\"cmd\":\"MEDIA\",\"action\":\"%s\"}\n", (detent < 0) ? "VOL_UP" : "VOL_DOWN");
+      sendJsonf("{\"cmd\":\"MEDIA\",\"action\":\"%s\"}\n", (detent < 0) ? "VOL_UP" : "VOL_DOWN");
     }
   }
 
-  // Push-button (SW on P5) -> Toggle Windows Audio Mute!
+  // Push-button (SW on P5) -> Programmable Knob Macro (default: Play/Pause in Companion!)
   bool swDown = (digitalRead(PIN_ENC_SW) == LOW);
   if (swDown != (lastEncSwState == LOW) && (now - lastEncSwMs > 50)) {
     lastEncSwMs = now;
     lastEncSwState = swDown ? LOW : HIGH;
     if (swDown) {
       sfxClick();
-      Serial.println("{\"cmd\":\"MEDIA\",\"action\":\"MUTE\"}");
-      showToast("Volume Mute Toggle", 1400);
+      if (pcConnected) {
+        sendJsonLine("{\"cmd\":\"KNOB_SW\"}");
+      } else {
+        showToast("PC Offline", 1400);
+      }
     }
   }
 }
@@ -513,6 +588,81 @@ bool applyJoystickPrefs(bool swapXY, bool invX, bool invY) {
   joyXArmed = false; // wait for stick to return to center before the next move
   joyYArmed = false;
   return true;
+}
+
+void loadWifiPrefs() {
+  wifiNetCount = 0;
+  wifiLastIdx = 0;
+  pairToken = "";
+  pairedPcName = "";
+  if (prefs.begin("marco", true)) {
+    pairToken = prefs.getString("ptok", "");
+    pairedPcName = prefs.getString("ppc", "");
+    int cnt = constrain((int)prefs.getUChar("wcnt", 0), 0, MAX_WIFI_NETS);
+    wifiLastIdx = constrain((int)prefs.getUChar("wlast", 0), 0, max(0, cnt - 1));
+    for (int i = 0; i < cnt; i++) {
+      String ks = "w" + String(i) + "s";
+      String kp = "w" + String(i) + "p";
+      String s = prefs.getString(ks.c_str(), "");
+      String p = prefs.getString(kp.c_str(), "");
+      if (s.length() > 0 && wifiNetCount < MAX_WIFI_NETS) {
+        wifiNets[wifiNetCount].ssid = s;
+        wifiNets[wifiNetCount].pass = p;
+        wifiNetCount++;
+      }
+    }
+    prefs.end();
+  }
+  if (wifiLastIdx >= wifiNetCount) wifiLastIdx = 0;
+}
+
+void saveWifiPrefs() {
+  if (prefs.begin("marco", false)) {
+    prefs.putString("ptok", pairToken);
+    prefs.putString("ppc", pairedPcName);
+    prefs.putUChar("wcnt", (uint8_t)wifiNetCount);
+    prefs.putUChar("wlast", (uint8_t)wifiLastIdx);
+    for (int i = 0; i < MAX_WIFI_NETS; i++) {
+      String ks = "w" + String(i) + "s";
+      String kp = "w" + String(i) + "p";
+      if (i < wifiNetCount) {
+        prefs.putString(ks.c_str(), wifiNets[i].ssid);
+        prefs.putString(kp.c_str(), wifiNets[i].pass);
+      } else {
+        prefs.remove(ks.c_str());
+        prefs.remove(kp.c_str());
+      }
+    }
+    prefs.end();
+  }
+}
+
+void startWifiAttempt(int idx) {
+  if (wifiNetCount <= 0 || pairToken.length() == 0) return;
+  wifiTryIdx = idx % wifiNetCount;
+  wifiAttemptStartMs = millis();
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(false);
+  WiFi.begin(wifiNets[wifiTryIdx].ssid.c_str(), wifiNets[wifiTryIdx].pass.c_str());
+}
+
+void emitWifiInfo() {
+  JsonDocument doc;
+  JsonObject wi = doc["wifi_info"].to<JsonObject>();
+  bool isWifiUp = (WiFi.status() == WL_CONNECTED);
+  wi["paired"] = (pairToken.length() > 0 && wifiNetCount > 0);
+  wi["connected"] = isWifiUp;
+  wi["ssid"] = isWifiUp ? WiFi.SSID() : "";
+  wi["ip"] = isWifiUp ? WiFi.localIP().toString() : "";
+  wi["rssi"] = isWifiUp ? WiFi.RSSI() : 0;
+  wi["id"] = marcoDeviceId;
+  wi["pc"] = pairedPcName;
+  JsonArray arr = wi["ssids"].to<JsonArray>();
+  for (int i = 0; i < wifiNetCount; i++) arr.add(wifiNets[i].ssid);
+  String out;
+  serializeJson(doc, out);
+  sendJsonLine(out);
 }
 
 // ============================================================================
@@ -675,13 +825,25 @@ bool ensureFaceSprite() {
   if (faceSpr.created()) return true;
   freeCardSprite();
   faceSpr.setColorDepth(16);
+  if (faceSpr.createSprite(312, 150) != nullptr) return true;
+  faceSpr.setColorDepth(8);
   return faceSpr.createSprite(312, 150) != nullptr;
+}
+
+// Returns the exact background color rendered by faceSpr (matches 16-bit colBg or quantized 8-bit fallback so zero box border!)
+uint16_t faceBgColor() {
+  if (faceSpr.created() && faceSpr.getColorDepth() == 8) {
+    return tft.color8to16(tft.color16to8(colBg));
+  }
+  return colBg;
 }
 
 bool ensureCardSprite() {
   if (cardSpr.created()) return true;
   freeFaceSprite();
   cardSpr.setColorDepth(16);
+  if (cardSpr.createSprite(140, 168) != nullptr) return true;
+  cardSpr.setColorDepth(8);
   return cardSpr.createSprite(140, 168) != nullptr;
 }
 
@@ -695,7 +857,7 @@ void drawVolumeOverlay(int pct) {
 
   // Clear the entire content area ONCE cleanly on activation -> seamless full-screen HUD!
   if (!volOverlayCleared) {
-    tft.fillRect(0, 42, 480, 240, colBg);
+    tft.fillRect(0, 42, 480, 240, faceBgColor());
     volOverlayCleared = true;
   }
 
@@ -773,7 +935,7 @@ void drawOtaProgressScreen(int pct, const char* subtitle, uint16_t accentCol) {
     tft.drawString("Updating Marco Firmware", 240, 102);
     tft.setFreeFont(nullptr);
     tft.setTextColor(colMuted, colCard);
-    tft.drawString("Do not unplug USB — auto-reboots when done", 240, 232, 2);
+    tft.drawString("Do not power off — auto-reboots when done", 240, 232, 2);
   }
 
   // Percentage + status line
@@ -1225,7 +1387,7 @@ void drawFace(FacePose pose, int tick) {
   if (pcConnected && ((int)pose != lastEmittedPose || boopCount != lastEmittedBoop)) {
     lastEmittedPose = (int)pose;
     lastEmittedBoop = boopCount;
-    Serial.printf("{\"face\":%d,\"boop\":%d}\n", (int)pose, boopCount);
+    sendJsonf("{\"face\":%d,\"boop\":%d}\n", (int)pose, boopCount);
   }
 }
 
@@ -1249,9 +1411,10 @@ void drawTabBar() {
 
 void drawBuddyFooter() {
   if (volOverlayActive) return;
-  tft.fillRect(0, 232, 480, 46, colBg);
+  uint16_t bg = faceBgColor();
+  tft.fillRect(0, 232, 480, 46, bg);
   tft.setTextDatum(TC_DATUM);
-  tft.setTextColor(colMuted, colBg);
+  tft.setTextColor(colMuted, bg);
   String leftPart = (pcConnected && pcDateStr.length() > 0) ? pcDateStr : String(timePeriodLabel());
   String sfxHint = buzzerMuted ? "  |  [OK] Boop (Muted)" : "  |  [OK] Boop Marco!";
   String footer = leftPart + (pcConnected ? sfxHint : "  |  Waiting for PC...");
@@ -1570,8 +1733,9 @@ void emitGifList() {
   doc["gif_active"] = (gifCount > 0 && currentGifIdx < gifCount) ? gifFiles[currentGifIdx] : "";
   doc["fs_used"] = fsReady ? (uint32_t)LittleFS.usedBytes() : 0;
   doc["fs_total"] = fsReady ? (uint32_t)LittleFS.totalBytes() : 0;
-  serializeJson(doc, Serial);
-  Serial.println();
+  String out;
+  serializeJson(doc, out);
+  sendJsonLine(out);
 }
 
 void drawGifPage() {
@@ -1678,11 +1842,15 @@ void drawPageContent() {
     return;
   }
   closeActiveGif();
-  tft.fillRect(0, 42, 480, 240, colBg);
   if (currentPage == 0) {
+    ensureFaceSprite();
+    tft.fillRect(0, 42, 480, 240, faceBgColor());
     drawFace(currentPose, animTick);
     drawBuddyFooter();
-  } else if (currentPage == 1) {
+    return;
+  }
+  tft.fillRect(0, 42, 480, 240, colBg);
+  if (currentPage == 1) {
     for (int i = 0; i < NUM_MACROS; i++) {
       drawMacroTile(i, i == selectedMacro, i == flashMacroIdx);
     }
@@ -1706,7 +1874,8 @@ void drawStatusBar() {
   statusSpr.drawRoundRect(10, 7, 78, 24, 6, pcConnected ? COL_GREEN : COL_AMBER);
   statusSpr.setTextDatum(MC_DATUM);
   statusSpr.setTextColor(pFg, pBg);
-  statusSpr.drawString(pcConnected ? "PC LIVE" : "OFFLINE", 49, 19, 2);
+  const char* liveLbl = !pcConnected ? "OFFLINE" : (activeLinkIsWifi ? "WIFI LIVE" : "USB LIVE");
+  statusSpr.drawString(liveLbl, 49, 19, 2);
 
   statusSpr.setTextDatum(ML_DATUM);
   String statusMid = toastText;
@@ -1821,13 +1990,13 @@ void fireMacro(int slotIdx) {
   }
 
   sfxMacro();
-  Serial.printf("{\"cmd\":\"MACRO\",\"slot\":%d}\n", slotIdx + 1);
+  sendJsonf("{\"cmd\":\"MACRO\",\"slot\":%d}\n", slotIdx + 1);
   showToast("Macro: " + macroLabels[slotIdx]);
 }
 
 void sendMediaCmd(const char* action) {
   sfxClick();
-  Serial.printf("{\"cmd\":\"MEDIA\",\"action\":\"%s\"}\n", action);
+  sendJsonf("{\"cmd\":\"MEDIA\",\"action\":\"%s\"}\n", action);
   // BUG-14 FIX: Instant optimistic PLAYING/PAUSED pill flip (0ms perceived delay!)
   if (strcmp(action, "PLAY_PAUSE") == 0 && pcConnected && mediaTitle.length() > 0) {
     mediaPlaying = !mediaPlaying;
@@ -1892,7 +2061,7 @@ void boopMarco() {
   } else if (pcConnected) {
     lastEmittedPose = (int)currentPose;
     lastEmittedBoop = boopCount;
-    Serial.printf("{\"face\":%d,\"boop\":%d}\n", (int)currentPose, boopCount);
+    sendJsonf("{\"face\":%d,\"boop\":%d}\n", (int)currentPose, boopCount);
   }
 }
 
@@ -1956,18 +2125,135 @@ void handleIrCommand(uint8_t cmd) {
   }
 }
 
-void processSerialJson(const String& line) {
+void processSerialJson(const String& line, bool fromWifi = false) {
   JsonDocument doc;
   if (deserializeJson(doc, line)) return;
 
+  // v1.18: Strict app-only pairing auth gate for Wi-Fi TCP clients
+  if (fromWifi && !wifiClientAuthed) {
+    if (doc["auth"].is<const char*>()) {
+      String tok = String(doc["auth"].as<const char*>());
+      if (pairToken.length() > 0 && tok == pairToken) {
+        wifiClientAuthed = true;
+        activeLinkIsWifi = true;
+        pcConnected = true;
+        lastPacketMs = millis();
+        sendJsonf("{\"auth_ok\":true,\"fw\":\"%s\",\"id\":\"%s\",\"ip\":\"%s\",\"rssi\":%d}\n",
+                  MARCO_FW_VER, marcoDeviceId.c_str(), WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
+        emitWifiInfo();
+        statusDirty = true;
+      } else {
+        if (wifiClient && wifiClient.connected()) {
+          wifiClient.println("{\"auth_ok\":false,\"err\":\"Unauthorized PC\"}");
+          wifiClient.flush();
+          wifiClient.stop();
+        }
+      }
+    } else if (wifiClient && wifiClient.connected()) {
+      wifiClient.println("{\"auth_ok\":false,\"err\":\"Auth required\"}");
+      wifiClient.flush();
+      wifiClient.stop();
+    }
+    return;
+  }
+
+  activeLinkIsWifi = fromWifi;
+
   if (doc["event"].is<const char*>() && strcmp(doc["event"].as<const char*>(), "PC_BYE") == 0) {
     handleDisconnect();
+    if (fromWifi && wifiClient && wifiClient.connected()) {
+      wifiClient.stop();
+      wifiClientAuthed = false;
+    }
     return;
   }
 
   bool wasConnected = pcConnected;
   pcConnected = true;
   lastPacketMs = millis();
+
+  // v1.18: Wireless Pairing & Multi-SSID NVS Management
+  if (!doc["wifi_info"].isNull()) {
+    emitWifiInfo();
+    return;
+  }
+  if (doc["wifi_pair"].is<JsonObject>()) {
+    JsonObject wp = doc["wifi_pair"].as<JsonObject>();
+    String ssid = wp["ssid"].is<const char*>() ? String(wp["ssid"].as<const char*>()) : "";
+    String pass = wp["pass"].is<const char*>() ? String(wp["pass"].as<const char*>()) : "";
+    String tok  = wp["token"].is<const char*>() ? String(wp["token"].as<const char*>()) : "";
+    String pc   = wp["pc"].is<const char*>() ? String(wp["pc"].as<const char*>()) : "";
+    ssid.trim();
+    if (tok.length() > 0) pairToken = tok;
+    if (pc.length() > 0) pairedPcName = pc;
+    int targetIdx = -1;
+    if (ssid.length() > 0) {
+      for (int i = 0; i < wifiNetCount; i++) {
+        if (wifiNets[i].ssid == ssid) {
+          wifiNets[i].pass = pass;
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx < 0) {
+        if (wifiNetCount < MAX_WIFI_NETS) {
+          targetIdx = wifiNetCount++;
+        } else {
+          // Shift oldest out to make room for the new network
+          for (int i = 0; i < MAX_WIFI_NETS - 1; i++) wifiNets[i] = wifiNets[i + 1];
+          targetIdx = MAX_WIFI_NETS - 1;
+        }
+        wifiNets[targetIdx].ssid = ssid;
+        wifiNets[targetIdx].pass = pass;
+      }
+      wifiLastIdx = targetIdx;
+    }
+    saveWifiPrefs();
+    if (targetIdx >= 0 && pairToken.length() > 0) {
+      wifiWasConnected = false;
+      startWifiAttempt(targetIdx);
+      showToast("Wi-Fi Pairing...", 2400);
+    }
+    emitWifiInfo();
+    return;
+  }
+  if (doc["wifi_del"].is<const char*>()) {
+    String delSsid = String(doc["wifi_del"].as<const char*>());
+    int out = 0;
+    for (int i = 0; i < wifiNetCount; i++) {
+      if (wifiNets[i].ssid != delSsid) {
+        wifiNets[out++] = wifiNets[i];
+      }
+    }
+    wifiNetCount = out;
+    if (wifiLastIdx >= wifiNetCount) wifiLastIdx = 0;
+    saveWifiPrefs();
+    if (wifiNetCount == 0) {
+      if (wifiClient && wifiClient.connected()) wifiClient.stop();
+      wifiClientAuthed = false;
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+    }
+    showToast("Wi-Fi Removed", 1400);
+    emitWifiInfo();
+    return;
+  }
+  if (!doc["wifi_unpair"].isNull()) {
+    wifiNetCount = 0;
+    wifiLastIdx = 0;
+    pairToken = "";
+    pairedPcName = "";
+    saveWifiPrefs();
+    if (wifiClient && wifiClient.connected()) wifiClient.stop();
+    wifiClientAuthed = false;
+    wifiServerStarted = false;
+    wifiWasConnected = false;
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+    showToast("Wi-Fi Unpaired", 1600);
+    emitWifiInfo();
+    return;
+  }
 
   if (doc["cmd"].is<const char*>() && strcmp(doc["cmd"].as<const char*>(), "BOOP") == 0) {
     boopMarco();
@@ -2010,7 +2296,7 @@ void processSerialJson(const String& line) {
       }
     }
     if (gifUploading) showToast("Uploading GIF...", 3000);
-    Serial.printf("{\"gif_ack\":0,\"ok\":%s}\n", gifUploading ? "true" : "false");
+    sendJsonf("{\"gif_ack\":0,\"ok\":%s}\n", gifUploading ? "true" : "false");
     return;
   }
   if (!doc["gif_abort"].isNull()) {
@@ -2032,7 +2318,7 @@ void processSerialJson(const String& line) {
       int n = decodeBase64(doc["b64"].as<const char*>(), decBuf, sizeof(decBuf));
       if (n > 0) gifUploadFile.write(decBuf, n);
     }
-    Serial.printf("{\"gif_ack\":%d}\n", idx + 1);
+    sendJsonf("{\"gif_ack\":%d}\n", idx + 1);
     return;
   }
   if (!doc["gif_end"].isNull()) {
@@ -2083,7 +2369,7 @@ void processSerialJson(const String& line) {
     scanGifFiles();
     if (currentPage == 4) drawGifPage();
     showToast("GIF Storage Reset!", 1600);
-    Serial.println("{\"log\":\"[ESP32] GIF LittleFS storage formatted (0 KB used).\"}");
+    sendJsonLine("{\"log\":\"[ESP32] GIF LittleFS storage formatted (0 KB used).\"}");
     emitGifList();
     return;
   }
@@ -2096,11 +2382,11 @@ void processSerialJson(const String& line) {
 
   // Firmware version query
   if (!doc["fw_ver"].isNull()) {
-    Serial.printf("{\"fw\":\"%s\"}\n", MARCO_FW_VER);
+    sendJsonf("{\"fw\":\"%s\"}\n", MARCO_FW_VER);
     return;
   }
 
-  // USB Serial OTA (<Update.h> dual-partition app0/app1 hands-free flashing!)
+  // USB & Wi-Fi OTA (<Update.h> dual-partition app0/app1 hands-free flashing!)
   if (!doc["ota_start"].isNull()) {
     uint32_t sz = doc["ota_start"].as<uint32_t>();
     uint32_t crc = doc["crc"] | 0UL;
@@ -2117,11 +2403,11 @@ void processSerialJson(const String& line) {
     otaLastDrawnPct = -1;
     if (sz >= 65536 && Update.begin(sz, U_FLASH)) {
       otaActive = true;
-      drawOtaProgressScreen(0, "Receiving firmware over USB...", colAccent);
-      Serial.println("{\"ota_ack\":0,\"ok\":true}");
+      drawOtaProgressScreen(0, activeLinkIsWifi ? "Receiving firmware over Wi-Fi..." : "Receiving firmware over USB...", colAccent);
+      sendJsonLine("{\"ota_ack\":0,\"ok\":true}");
     } else {
       otaActive = false;
-      Serial.printf("{\"ota_ack\":0,\"ok\":false,\"err\":\"Update.begin failed (err=%u)\"}\n", (unsigned)Update.getError());
+      sendJsonf("{\"ota_ack\":0,\"ok\":false,\"err\":\"Update.begin failed (err=%u)\"}\n", (unsigned)Update.getError());
     }
     return;
   }
@@ -2133,28 +2419,28 @@ void processSerialJson(const String& line) {
     otaLastDrawnPct = -1;
     redrawAll();
     showToast("OTA Cancelled", 1600);
-    Serial.println("{\"ota_done\":true,\"ok\":false,\"err\":\"Aborted\"}");
+    sendJsonLine("{\"ota_done\":true,\"ok\":false,\"err\":\"Aborted\"}");
     return;
   }
   if (!doc["ota_chunk"].isNull() && doc["b64"].is<const char*>()) {
     int idx = doc["ota_chunk"].as<int>();
     if (!otaActive) {
-      Serial.println("{\"ota_ack\":0,\"ok\":false,\"err\":\"OTA not active\"}");
+      sendJsonLine("{\"ota_ack\":0,\"ok\":false,\"err\":\"OTA not active\"}");
       return;
     }
     if (idx < otaExpectedChunk) {
       // Idempotent ACK on timeout retry — never double-write!
-      Serial.printf("{\"ota_ack\":%d,\"ok\":true}\n", otaExpectedChunk);
+      sendJsonf("{\"ota_ack\":%d,\"ok\":true}\n", otaExpectedChunk);
       return;
     }
     if (idx != otaExpectedChunk) {
-      Serial.printf("{\"ota_ack\":%d,\"ok\":false,\"err\":\"Chunk out of order\"}\n", otaExpectedChunk);
+      sendJsonf("{\"ota_ack\":%d,\"ok\":false,\"err\":\"Chunk out of order\"}\n", otaExpectedChunk);
       return;
     }
     uint8_t decBuf[520];
     int n = decodeBase64(doc["b64"].as<const char*>(), decBuf, sizeof(decBuf));
     if (n <= 0) {
-      Serial.printf("{\"ota_ack\":%d,\"ok\":false,\"err\":\"Empty base64 chunk\"}\n", idx);
+      sendJsonf("{\"ota_ack\":%d,\"ok\":false,\"err\":\"Empty base64 chunk\"}\n", idx);
       return;
     }
     size_t w = Update.write(decBuf, (size_t)n);
@@ -2163,7 +2449,7 @@ void processSerialJson(const String& line) {
       otaActive = false;
       otaLastDrawnPct = -1;
       redrawAll();
-      Serial.printf("{\"ota_ack\":%d,\"ok\":false,\"err\":\"Flash write error (%u)\"}\n", idx, (unsigned)Update.getError());
+      sendJsonf("{\"ota_ack\":%d,\"ok\":false,\"err\":\"Flash write error (%u)\"}\n", idx, (unsigned)Update.getError());
       return;
     }
     otaRunningCrc = crc32Update(otaRunningCrc, decBuf, (size_t)n);
@@ -2173,12 +2459,12 @@ void processSerialJson(const String& line) {
     if (pct >= otaLastDrawnPct + 2 || pct == 100) {
       drawOtaProgressScreen(pct, nullptr, colAccent);
     }
-    Serial.printf("{\"ota_ack\":%d,\"ok\":true}\n", otaExpectedChunk);
+    sendJsonf("{\"ota_ack\":%d,\"ok\":true}\n", otaExpectedChunk);
     return;
   }
   if (!doc["ota_end"].isNull()) {
     if (!otaActive) {
-      Serial.println("{\"ota_done\":true,\"ok\":false,\"err\":\"OTA not active\"}");
+      sendJsonLine("{\"ota_done\":true,\"ok\":false,\"err\":\"OTA not active\"}");
       return;
     }
     uint32_t finalCrc = ~otaRunningCrc;
@@ -2187,16 +2473,16 @@ void processSerialJson(const String& line) {
       otaActive = false;
       otaLastDrawnPct = -1;
       redrawAll();
-      Serial.printf("{\"ota_done\":true,\"ok\":false,\"err\":\"Verify failed (size %u/%u, crc %08X/%08X)\"}\n",
-                    (unsigned)otaWritten, (unsigned)otaTotalSize, (unsigned)finalCrc, (unsigned)otaExpectedCrc);
+      sendJsonf("{\"ota_done\":true,\"ok\":false,\"err\":\"Verify failed (size %u/%u, crc %08X/%08X)\"}\n",
+                (unsigned)otaWritten, (unsigned)otaTotalSize, (unsigned)finalCrc, (unsigned)otaExpectedCrc);
       return;
     }
     if (Update.end(true)) {
       otaActive = false;
       drawOtaProgressScreen(100, "Verified! Rebooting into new firmware...", COL_GREEN);
       sfxMacro();
-      Serial.println("{\"ota_done\":true,\"ok\":true}");
-      Serial.flush();
+      sendJsonLine("{\"ota_done\":true,\"ok\":true}");
+      flushActiveTransport();
       delay(450);
       ESP.restart();
     } else {
@@ -2205,7 +2491,7 @@ void processSerialJson(const String& line) {
       otaActive = false;
       otaLastDrawnPct = -1;
       redrawAll();
-      Serial.printf("{\"ota_done\":true,\"ok\":false,\"err\":\"Update.end failed (%u)\"}\n", (unsigned)err);
+      sendJsonf("{\"ota_done\":true,\"ok\":false,\"err\":\"Update.end failed (%u)\"}\n", (unsigned)err);
     }
     return;
   }
@@ -2249,6 +2535,12 @@ void processSerialJson(const String& line) {
   // v1.16: Real Windows mute state after knob press (replaces fake volume popup)
   if (!doc["mute_state"].isNull()) {
     showToast(doc["mute_state"].as<bool>() ? "Audio: MUTED" : "Audio: ON", 1400);
+    return;
+  }
+
+  // v1.17: Clean toast message from Companion (e.g. programmable knob press)
+  if (doc["toast"].is<const char*>()) {
+    showToast(String(doc["toast"].as<const char*>()), 1500);
     return;
   }
 
@@ -2486,14 +2778,125 @@ void updateDeskBuddyAnimation(unsigned long now) {
   }
 }
 
+void updateWifi(unsigned long now) {
+  if (wifiNetCount <= 0 || pairToken.length() == 0) return;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wifiWasConnected) {
+      wifiWasConnected = true;
+      if (wifiTryIdx != wifiLastIdx) {
+        wifiLastIdx = wifiTryIdx;
+        saveWifiPrefs();
+      }
+      if (!wifiServerStarted) {
+        wifiServer.begin();
+        wifiServer.setNoDelay(true);
+        wifiServerStarted = true;
+      }
+      if (!otaActive) {
+        showToast("Wi-Fi: " + WiFi.localIP().toString(), 2200);
+      }
+      if (pcConnected && !activeLinkIsWifi) {
+        emitWifiInfo();
+      }
+    }
+
+    // Accept incoming TCP connection from Companion
+    if (wifiServerStarted && wifiServer.hasClient()) {
+      WiFiClient incoming = wifiServer.available();
+      if (incoming) {
+        if (wifiClient && wifiClient.connected()) {
+          wifiClient.stop();
+        }
+        wifiClient = incoming;
+        wifiClient.setNoDelay(true);
+        wifiClientAuthed = false;
+        wifiClientAuthDeadline = now + 3500;
+        wifiBuf = "";
+      }
+    }
+
+    // Pump incoming TCP lines
+    if (wifiClient && wifiClient.connected()) {
+      if (!wifiClientAuthed && now > wifiClientAuthDeadline) {
+        wifiClient.stop();
+      } else {
+        while (wifiClient.available()) {
+          char c = (char)wifiClient.read();
+          if (c == '\n') {
+            wifiBuf.trim();
+            if (wifiBuf.length() > 0) processSerialJson(wifiBuf, true);
+            wifiBuf = "";
+          } else if (wifiBuf.length() < 1024) {
+            wifiBuf += c;
+          }
+        }
+      }
+    } else if (wifiClientAuthed) {
+      wifiClientAuthed = false;
+      if (activeLinkIsWifi && pcConnected) {
+        handleDisconnect();
+      }
+    }
+
+    // Broadcast lightweight UDP LAN discovery beacon while no Wi-Fi client is connected
+    if (!otaActive && !wifiClientAuthed && (now - lastUdpBeaconMs >= 2500)) {
+      lastUdpBeaconMs = now;
+      char beacon[192];
+      snprintf(beacon, sizeof(beacon),
+               "{\"marco_id\":\"%s\",\"fw\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"paired\":true}",
+               marcoDeviceId.c_str(), MARCO_FW_VER, WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
+      wifiUdp.beginPacket(IPAddress(255, 255, 255, 255), MARCO_UDP_PORT);
+      wifiUdp.print(beacon);
+      wifiUdp.endPacket();
+    }
+  } else {
+    if (wifiWasConnected) {
+      wifiWasConnected = false;
+      wifiAttemptStartMs = now;
+      if (wifiClient && wifiClient.connected()) wifiClient.stop();
+      if (wifiClientAuthed && activeLinkIsWifi && pcConnected) {
+        wifiClientAuthed = false;
+        handleDisconnect();
+      }
+    }
+    if (!otaActive && (now - wifiAttemptStartMs >= 12000)) {
+      startWifiAttempt((wifiTryIdx + 1) % wifiNetCount);
+    }
+  }
+}
+
 void setup() {
   Serial.setRxBufferSize(4096);
   Serial.begin(460800);
   serialBuf.reserve(1024);
+  wifiBuf.reserve(1024);
   delay(250);
   randomSeed(esp_random());
   refillShuffleBag();
-  Serial.printf("{\"event\":\"MARCO_READY\",\"fw\":\"%s\"}\n", MARCO_FW_VER);
+
+  uint64_t mac = ESP.getEfuseMac();
+  char idBuf[16];
+  snprintf(idBuf, sizeof(idBuf), "%04X%08X", (uint16_t)(mac >> 32), (uint32_t)mac);
+  marcoDeviceId = String(idBuf);
+
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(colBg);
+
+  // Reserve statusSpr (36KB) + 16-bit faceSpr (93.6KB) BEFORE Wi-Fi starts so Wi-Fi never
+  // fragments the main contiguous DRAM block — gives 100% true 16-bit colors even in Wireless Mode!
+  statusSpr.setColorDepth(16);
+  statusSpr.createSprite(480, 38);
+  ensureFaceSprite();
+
+  loadJoystickPrefs();
+  loadWifiPrefs();
+  if (wifiNetCount > 0 && pairToken.length() > 0) {
+    startWifiAttempt(wifiLastIdx);
+  }
+
+  Serial.printf("{\"event\":\"MARCO_READY\",\"fw\":\"%s\",\"id\":\"%s\"}\n", MARCO_FW_VER, marcoDeviceId.c_str());
 
   pinMode(PIN_JOY_SW, INPUT_PULLUP);
   pinMode(PIN_BUZZER, OUTPUT);
@@ -2504,16 +2907,7 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_ENC_CLK), onEncoderEdge, CHANGE);
   attachInterrupt(digitalPinToInterrupt(PIN_ENC_DT), onEncoderEdge, CHANGE);
   analogReadResolution(12);
-  loadJoystickPrefs();
   IrReceiver.begin(PIN_IR_RX, DISABLE_LED_FEEDBACK);
-
-  tft.init();
-  tft.setRotation(1);
-  tft.fillScreen(colBg);
-
-  // Page-Scoped RAM: only statusSpr (36KB) is permanent; faceSpr & cardSpr allocate on-demand!
-  statusSpr.setColorDepth(16);
-  statusSpr.createSprite(480, 38);
 
   fsReady = LittleFS.begin(true);
   if (fsReady) scanGifFiles();
@@ -2530,7 +2924,7 @@ void loop() {
     char c = (char)Serial.read();
     if (c == '\n') {
       serialBuf.trim();
-      if (serialBuf.length() > 0) processSerialJson(serialBuf);
+      if (serialBuf.length() > 0) processSerialJson(serialBuf, false);
       serialBuf = "";
     } else if (serialBuf.length() < 1024) {
       serialBuf += c;
@@ -2538,6 +2932,7 @@ void loop() {
   }
 
   unsigned long now = millis();
+  updateWifi(now);
 
   if (otaActive) {
     updateSfx(now);

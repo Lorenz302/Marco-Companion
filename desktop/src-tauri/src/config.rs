@@ -42,6 +42,15 @@ fn default_false() -> bool {
     false
 }
 
+fn default_knob_action() -> MacroSlot {
+    MacroSlot {
+        slot: 0,
+        label: "Play/Pause".into(),
+        kind: "media".into(),
+        value: "play_pause".into(),
+    }
+}
+
 // v1.3.0: Joystick orientation (swap first, then invert) — mirrored to Marco's NVS
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct JoystickCfg {
@@ -51,6 +60,37 @@ pub struct JoystickCfg {
     pub invert_x: bool,
     #[serde(default)]
     pub invert_y: bool,
+}
+
+fn default_conn_mode() -> String {
+    "auto".to_string()
+}
+
+// v1.4.0: Wireless Wi-Fi & "Pair to This PC" settings
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WifiCfg {
+    #[serde(default = "default_conn_mode")]
+    pub connection_mode: String, // "auto" | "usb" | "wifi"
+    #[serde(default)]
+    pub paired: bool,
+    #[serde(default)]
+    pub pair_token: String,
+    #[serde(default)]
+    pub device_ip: String,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl Default for WifiCfg {
+    fn default() -> Self {
+        Self {
+            connection_mode: default_conn_mode(),
+            paired: false,
+            pair_token: String::new(),
+            device_ip: String::new(),
+            device_id: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +110,10 @@ pub struct MarcoConfig {
     pub fonts: MarcoFonts,
     #[serde(default)]
     pub joystick: JoystickCfg,
+    #[serde(default)]
+    pub wifi: WifiCfg,
+    #[serde(default = "default_knob_action")]
+    pub knob_action: MacroSlot,
     pub macros: Vec<MacroSlot>,
 }
 
@@ -87,6 +131,8 @@ impl Default for MarcoConfig {
             youtube_focus_fallback: false,
             fonts: MarcoFonts::default(),
             joystick: JoystickCfg::default(),
+            wifi: WifiCfg::default(),
+            knob_action: default_knob_action(),
             macros: vec![
                 MacroSlot { slot: 1,  label: "1: Mute".into(),   kind: "hotkey".into(), value: "ctrl+shift+m".into() },
                 MacroSlot { slot: 2,  label: "2: Deafen".into(), kind: "hotkey".into(), value: "ctrl+shift+d".into() },
