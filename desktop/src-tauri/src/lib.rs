@@ -1321,12 +1321,17 @@ fn list_installed_apps() -> Vec<InstalledApp> {
 }
 
 #[tauri::command]
-fn browse_app_file() -> Option<String> {
-    rfd::FileDialog::new()
-        .set_title("Choose Application or Shortcut")
-        .add_filter("Applications", &["exe", "lnk", "bat", "cmd"])
-        .pick_file()
-        .map(|p| p.to_string_lossy().to_string())
+async fn browse_app_file() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Choose Application or Shortcut")
+            .add_filter("Applications", &["exe", "lnk", "bat", "cmd"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
@@ -1524,7 +1529,7 @@ fn refresh_gifs(shared: State<Arc<SharedApp>>) {
 }
 
 #[tauri::command]
-fn pick_and_start_ota(app: AppHandle, shared: State<Arc<SharedApp>>) -> Result<String, String> {
+async fn pick_and_start_ota(app: AppHandle, shared: State<'_, Arc<SharedApp>>) -> Result<String, String> {
     let (is_conn, transport) = {
         let st = shared.state.lock().unwrap();
         (st.connected, st.transport.clone())
@@ -1539,11 +1544,16 @@ fn pick_and_start_ota(app: AppHandle, shared: State<Arc<SharedApp>>) -> Result<S
         return Err("Wait for the active GIF upload to finish or cancel it first.".into());
     }
 
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Select Marco Firmware Binary (marco_v1.ino.bin)")
-        .add_filter("ESP32 Firmware (.bin)", &["bin"])
-        .pick_file()
-    else {
+    let picked = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Select Marco Firmware Binary (marco_v1.ino.bin)")
+            .add_filter("ESP32 Firmware (.bin)", &["bin"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(path) = picked else {
         return Ok("Cancelled".into());
     };
 
@@ -1951,6 +1961,13 @@ pub fn run() {
                     }
                     "quit" => {
                         shared_tray.shutdown_requested.store(true, Ordering::Relaxed);
+                        {
+                            use std::os::windows::process::CommandExt;
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/F", "/IM", "marco-sensor-helper.exe"])
+                                .creation_flags(0x08000000)
+                                .output();
+                        }
                         thread::sleep(Duration::from_millis(220));
                         app_h.exit(0);
                     }
@@ -1976,13 +1993,40 @@ pub fn run() {
         })
         .on_window_event(move |window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let min_to_tray = shared_close.config.lock().unwrap().minimize_to_tray;
+                let min_to_tray = shared_close
+                    .config
+                    .lock()
+                    .map(|c| c.minimize_to_tray)
+                    .unwrap_or(true);
                 if min_to_tray {
                     api.prevent_close();
-                    let _ = window.hide();
+                    let win_clone = window.clone();
+                    let _ = window.app_handle().run_on_main_thread(move || {
+                        if win_clone.hide().is_err() || win_clone.is_visible().unwrap_or(false) {
+                            if let Ok(hwnd_raw) = win_clone.hwnd() {
+                                use windows::Win32::Foundation::HWND;
+                                use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                                unsafe {
+                                    let _ = ShowWindow(HWND(hwnd_raw.0), SW_HIDE);
+                                }
+                            }
+                        }
+                    });
                 } else {
+                    api.prevent_close();
                     shared_close.shutdown_requested.store(true, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(200));
+                    let app_h = window.app_handle().clone();
+                    thread::spawn(move || {
+                        {
+                            use std::os::windows::process::CommandExt;
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/F", "/IM", "marco-sensor-helper.exe"])
+                                .creation_flags(0x08000000)
+                                .output();
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                        app_h.exit(0);
+                    });
                 }
             }
         })

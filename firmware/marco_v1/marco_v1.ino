@@ -31,7 +31,7 @@
 #include <Preferences.h>
 using fs::File;
 
-constexpr const char* MARCO_FW_VER = "v1.23";
+constexpr const char* MARCO_FW_VER = "v1.24";
 
 enum FacePose {
   POSE_SLEEP = 0, POSE_SWEAT, POSE_VIBING, POSE_RAGE, POSE_SLEEPY_STIR,
@@ -119,6 +119,7 @@ bool printDirty = false;
 // v1.23: Rearrangeable base tab order (0=Buddy, 1=Macros, 2=Telemetry, 3=Media, 4=GIFs), persisted in NVS
 uint8_t tabOrder[5] = { 0, 1, 2, 3, 4 };
 uint8_t lastIrCmd = 0;
+unsigned long lastIrRxMs = 0;
 unsigned long lastIrRepeatMs = 0;
 
 int visiblePageCount() {
@@ -3270,19 +3271,31 @@ void loop() {
     }
   }
 
-  // IR Remote (v1.23: NEC-only + MARK_EXCESS=200 + 35% tolerance + hold-to-repeat on UP/DOWN/LEFT/RIGHT!)
+  // IR Remote (v1.24: clear stale lastIrCmd on >450ms gap or UNKNOWN non-repeat so holding a new key never repeats the old key!)
+  if (lastIrCmd != 0 && (now - lastIrRxMs > 450)) {
+    lastIrCmd = 0;
+  }
   if (IrReceiver.decode()) {
     bool isRepeat = (IrReceiver.decodedIRData.flags & IRDATA_FLAGS_IS_REPEAT) != 0;
-    if (!isRepeat && IrReceiver.decodedIRData.protocol != UNKNOWN) {
-      lastIrCmd = (uint8_t)IrReceiver.decodedIRData.command;
-      lastIrRepeatMs = now;
-      handleIrCommand(lastIrCmd);
-    } else if (isRepeat && lastIrCmd != 0 && (now - lastIrRepeatMs >= 130)) {
-      const char* rk = decodeLafvinKey(lastIrCmd);
-      if (strcmp(rk, "UP") == 0 || strcmp(rk, "DOWN") == 0 ||
-          strcmp(rk, "LEFT") == 0 || strcmp(rk, "RIGHT") == 0) {
+    if (!isRepeat) {
+      if (IrReceiver.decodedIRData.protocol != UNKNOWN) {
+        lastIrCmd = (uint8_t)IrReceiver.decodedIRData.command;
+        lastIrRxMs = now;
         lastIrRepeatMs = now;
         handleIrCommand(lastIrCmd);
+      } else {
+        // New button press failed to decode -> clear previous key so repeats never fire the old direction
+        lastIrCmd = 0;
+      }
+    } else if (lastIrCmd != 0 && (now - lastIrRxMs <= 450)) {
+      lastIrRxMs = now;
+      if (now - lastIrRepeatMs >= 130) {
+        const char* rk = decodeLafvinKey(lastIrCmd);
+        if (strcmp(rk, "UP") == 0 || strcmp(rk, "DOWN") == 0 ||
+            strcmp(rk, "LEFT") == 0 || strcmp(rk, "RIGHT") == 0) {
+          lastIrRepeatMs = now;
+          handleIrCommand(lastIrCmd);
+        }
       }
     }
     IrReceiver.resume();
