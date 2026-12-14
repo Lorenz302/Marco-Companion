@@ -31,7 +31,7 @@
 #include <Preferences.h>
 using fs::File;
 
-constexpr const char* MARCO_FW_VER = "v1.24";
+constexpr const char* MARCO_FW_VER = "v1.25";
 
 enum FacePose {
   POSE_SLEEP = 0, POSE_SWEAT, POSE_VIBING, POSE_RAGE, POSE_SLEEPY_STIR,
@@ -160,7 +160,7 @@ int gifOffY = 0;
 int gifCanvasW = 0;
 int gifCanvasH = 0;
 int gifScale = 1;
-uint16_t gifLineBuf[480];
+uint16_t gifLineBuf[960]; // 480x2 for batched 2x scanline pushes (halves TFT setAddrWindow calls!)
 
 constexpr int MAX_GIFS = 16;
 String gifFiles[MAX_GIFS];
@@ -1733,6 +1733,7 @@ void gifDrawCb(GIFDRAW* pDraw) {
     pDraw->ucHasTransparency = 0;
   }
 
+  tft.startWrite();
   if (pDraw->ucHasTransparency) {
     uint8_t ucTrans = pDraw->ucTransparent;
     int x = 0;
@@ -1751,9 +1752,15 @@ void gifDrawCb(GIFDRAW* pDraw) {
         if (drawX < 0) { skip = -drawX; drawX = 0; }
         int maxW = min(outLen - skip, 480 - drawX);
         if (maxW > 0) {
-          for (int dy = 0; dy < sc; dy++) {
-            int yy = yBase + dy;
-            if (yy >= 0 && yy < 320) tft.pushImage(drawX, yy, maxW, 1, &gifLineBuf[skip]);
+          if (sc == 2 && yBase >= 0 && yBase + 1 < 320) {
+            if (skip > 0) memmove(&gifLineBuf[0], &gifLineBuf[skip], maxW * sizeof(uint16_t));
+            memcpy(&gifLineBuf[maxW], &gifLineBuf[0], maxW * sizeof(uint16_t));
+            tft.pushImage(drawX, yBase, maxW, 2, gifLineBuf);
+          } else {
+            for (int dy = 0; dy < sc; dy++) {
+              int yy = yBase + dy;
+              if (yy >= 0 && yy < 320) tft.pushImage(drawX, yy, maxW, 1, &gifLineBuf[skip]);
+            }
           }
         }
       }
@@ -1769,12 +1776,19 @@ void gifDrawCb(GIFDRAW* pDraw) {
     int drawX = max(0, xBase);
     int maxW = min(outLen - skip, 480 - drawX);
     if (maxW > 0) {
-      for (int dy = 0; dy < sc; dy++) {
-        int yy = yBase + dy;
-        if (yy >= 0 && yy < 320) tft.pushImage(drawX, yy, maxW, 1, &gifLineBuf[skip]);
+      if (sc == 2 && yBase >= 0 && yBase + 1 < 320) {
+        if (skip > 0) memmove(&gifLineBuf[0], &gifLineBuf[skip], maxW * sizeof(uint16_t));
+        memcpy(&gifLineBuf[maxW], &gifLineBuf[0], maxW * sizeof(uint16_t));
+        tft.pushImage(drawX, yBase, maxW, 2, gifLineBuf);
+      } else {
+        for (int dy = 0; dy < sc; dy++) {
+          int yy = yBase + dy;
+          if (yy >= 0 && yy < 320) tft.pushImage(drawX, yy, maxW, 1, &gifLineBuf[skip]);
+        }
       }
     }
   }
+  tft.endWrite();
 }
 
 void closeActiveGif() {

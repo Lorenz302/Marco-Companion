@@ -1429,9 +1429,14 @@ fn boop_marco(shared: State<Arc<SharedApp>>) {
 
 #[tauri::command]
 async fn pick_and_upload_gif(
+    fill_screen: Option<bool>,
+    single_gif: Option<bool>,
     app: AppHandle,
     shared: State<'_, Arc<SharedApp>>,
 ) -> Result<String, String> {
+    let fill = fill_screen.unwrap_or(true);
+    let single = single_gif.unwrap_or(false);
+
     let (is_conn, fs_used, fs_total, existing_list) = {
         let st = shared.state.lock().unwrap();
         (st.connected, st.fs_used, st.fs_total, st.gif_list.clone())
@@ -1443,11 +1448,16 @@ async fn pick_and_upload_gif(
         return Err("Another GIF upload is already in progress. Cancel it first.".into());
     }
 
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Choose an Animated GIF for Marco")
-        .add_filter("Animated GIF", &["gif"])
-        .pick_file()
-    else {
+    let picked = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Choose an Animated GIF for Marco")
+            .add_filter("Animated GIF", &["gif"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(path) = picked else {
         return Ok("Cancelled".into());
     };
 
@@ -1455,20 +1465,42 @@ async fn pick_and_upload_gif(
     let app_bg = app.clone();
     shared_bg.push_log(&app_bg, format!("Optimizing GIF: {}...", path.display()));
 
-    let opt = tauri::async_runtime::spawn_blocking(move || gif_opt::optimize_gif(&path))
+    let opts = gif_opt::GifOptOptions {
+        fill_screen: fill,
+        single_gif_mode: single,
+    };
+    let opt = tauri::async_runtime::spawn_blocking(move || gif_opt::optimize_gif(&path, opts))
         .await
         .map_err(|e| e.to_string())??;
 
-    // Pre-upload LittleFS free-space limiter (with 48 KB safety buffer!)
+    // Pre-upload LittleFS free-space check (Single GIF mode auto-clears old GIFs to use full flash!)
     if fs_total > 0 {
-        let replacing_existing = existing_list.iter().any(|n| n == &opt.name);
-        let free_bytes = fs_total.saturating_sub(fs_used) as usize;
-        if !replacing_existing && opt.bytes.len() + 48_000 > free_bytes {
-            return Err(format!(
-                "Not enough space on Marco flash! Needs {} KB, only {} KB free — delete an old GIF first.",
-                (opt.bytes.len() + 1023) / 1024,
-                free_bytes / 1024
-            ));
+        if single {
+            if opt.bytes.len() + 64_000 > fs_total as usize {
+                return Err(format!(
+                    "GIF ({} KB) exceeds Marco's total LittleFS storage ({} KB).",
+                    (opt.bytes.len() + 1023) / 1024,
+                    fs_total / 1024
+                ));
+            }
+            if !existing_list.is_empty() {
+                shared_bg.push_log(&app_bg, "Single GIF mode: clearing old GIFs to use full flash...".into());
+                shared_bg.queue_json("{\"gif_clear\":true}\n".into());
+                // Give ESP32 a moment to format LittleFS cleanly before starting upload
+                tauri::async_runtime::spawn_blocking(|| thread::sleep(Duration::from_millis(900)))
+                    .await
+                    .ok();
+            }
+        } else {
+            let replacing_existing = existing_list.iter().any(|n| n == &opt.name);
+            let free_bytes = fs_total.saturating_sub(fs_used) as usize;
+            if !replacing_existing && opt.bytes.len() + 48_000 > free_bytes {
+                return Err(format!(
+                    "Not enough space on Marco flash! Needs {} KB, only {} KB free — delete an old GIF first or switch to Single GIF mode.",
+                    (opt.bytes.len() + 1023) / 1024,
+                    free_bytes / 1024
+                ));
+            }
         }
     }
 

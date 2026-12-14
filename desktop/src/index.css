@@ -7,6 +7,9 @@
     height: 100%;
     overflow: hidden;
   }
+  button {
+    user-select: none;
+  }
 }
 
 /* Light Mode surface, border, and text tokens (exact FFTP Tailwind v4 token map) */

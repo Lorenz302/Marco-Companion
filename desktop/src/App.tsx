@@ -184,6 +184,8 @@ export function App() {
   const [gifProgress, setGifProgress] = useState<GifProgressEvent | null>(null);
   const [gifStatusMsg, setGifStatusMsg] = useState<string | null>(null);
   const [gifIsError, setGifIsError] = useState(false);
+  const [gifFillScreen, setGifFillScreen] = useState(true);
+  const [gifSingleMode, setGifSingleMode] = useState(false);
   const [otaProgress, setOtaProgress] = useState<OtaProgressEvent | null>(null);
   const [otaStatusMsg, setOtaStatusMsg] = useState<string | null>(null);
   const [otaIsError, setOtaIsError] = useState(false);
@@ -382,7 +384,10 @@ export function App() {
     setGifStatusMsg(null);
     setGifIsError(false);
     try {
-      const msg = await invoke<string>("pick_and_upload_gif");
+      const msg = await invoke<string>("pick_and_upload_gif", {
+        fillScreen: gifFillScreen,
+        singleGif: gifSingleMode,
+      });
       if (msg !== "Cancelled") setGifStatusMsg(msg);
     } catch (e) {
       setGifIsError(true);
@@ -1356,6 +1361,64 @@ export function App() {
                   )}
                 </button>
               </div>
+            </div>
+
+            {/* Upload Options: Fill/Fit + Multi-GIF vs Single GIF (~1.1 MB) */}
+            <div className="p-3.5 rounded-xl border border-zinc-800 bg-zinc-900/75 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-4">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-zinc-400 mr-1">Framing:</span>
+                  <button
+                    onClick={() => setGifFillScreen(true)}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                      gifFillScreen
+                        ? "border-sky-500 bg-sky-500/15 text-sky-300"
+                        : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    Fill Screen (3:2 Crop)
+                  </button>
+                  <button
+                    onClick={() => setGifFillScreen(false)}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                      !gifFillScreen
+                        ? "border-sky-500 bg-sky-500/15 text-sky-300"
+                        : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    Fit (No Crop)
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-zinc-400 mr-1">Storage:</span>
+                  <button
+                    onClick={() => setGifSingleMode(false)}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                      !gifSingleMode
+                        ? "border-sky-500 bg-sky-500/15 text-sky-300"
+                        : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    Multi-GIF (~420 KB)
+                  </button>
+                  <button
+                    onClick={() => setGifSingleMode(true)}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                      gifSingleMode
+                        ? "border-sky-500 bg-sky-500/15 text-sky-300"
+                        : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    Single GIF (~1.1 MB)
+                  </button>
+                </div>
+              </div>
+              {gifSingleMode && (
+                <span className="text-[11px] text-amber-400">
+                  Uploading in Single GIF mode automatically clears existing GIFs to use full flash.
+                </span>
+              )}
             </div>
 
             {/* Storage Bar + 1-Click Reset GIF Storage */}
