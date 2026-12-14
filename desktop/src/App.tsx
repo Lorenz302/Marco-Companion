@@ -61,6 +61,7 @@ const DEFAULT_CONFIG: MarcoConfig = {
   joystick: { swap_xy: false, invert_x: false, invert_y: false },
   wifi: { connection_mode: "auto", paired: false, pair_token: "", device_ip: "", device_id: "" },
   bambu: { enabled: false, ip: "", serial: "", access_code: "" },
+  tab_order: [0, 1, 2, 3, 4],
   knob_action: DEFAULT_KNOB_ACTION,
   macros: [],
 };
@@ -213,6 +214,10 @@ export function App() {
           joystick: { ...DEFAULT_CONFIG.joystick, ...(cfg.joystick || {}) },
           wifi: { ...DEFAULT_CONFIG.wifi, ...(cfg.wifi || {}) },
           bambu: { ...DEFAULT_CONFIG.bambu, ...(cfg.bambu || {}) },
+          tab_order:
+            Array.isArray(cfg.tab_order) && cfg.tab_order.length === 5
+              ? cfg.tab_order
+              : [0, 1, 2, 3, 4],
           knob_action: { ...DEFAULT_KNOB_ACTION, ...(cfg.knob_action || {}), slot: 0 },
         };
         setConfig(safeCfg);

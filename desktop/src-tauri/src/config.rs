@@ -106,6 +106,10 @@ pub struct BambuCfg {
     pub access_code: String,
 }
 
+fn default_tab_order() -> Vec<u8> {
+    vec![0, 1, 2, 3, 4]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MarcoConfig {
     pub port: String,
@@ -127,6 +131,8 @@ pub struct MarcoConfig {
     pub wifi: WifiCfg,
     #[serde(default)]
     pub bambu: BambuCfg,
+    #[serde(default = "default_tab_order")]
+    pub tab_order: Vec<u8>,
     #[serde(default = "default_knob_action")]
     pub knob_action: MacroSlot,
     pub macros: Vec<MacroSlot>,
@@ -148,6 +154,7 @@ impl Default for MarcoConfig {
             joystick: JoystickCfg::default(),
             wifi: WifiCfg::default(),
             bambu: BambuCfg::default(),
+            tab_order: default_tab_order(),
             knob_action: default_knob_action(),
             macros: vec![
                 MacroSlot { slot: 1,  label: "1: Mute".into(),   kind: "hotkey".into(), value: "ctrl+shift+m".into() },

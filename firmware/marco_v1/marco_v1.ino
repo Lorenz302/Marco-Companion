@@ -19,6 +19,10 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <TFT_eSPI.h>
+// v1.23: Lock IRremote to NEC-only + MARK_EXCESS_MICROS=200 (matches VS1838B +350us mark stretch) + 35% tolerance
+#define DECODE_NEC
+#define MARK_EXCESS_MICROS 200
+#define TOLERANCE_FOR_DECODERS_MARK_OR_SPACE_MATCHING 35
 #include <IRremote.hpp>
 #include <ArduinoJson.h>
 #include <LittleFS.h>
@@ -27,7 +31,7 @@
 #include <Preferences.h>
 using fs::File;
 
-constexpr const char* MARCO_FW_VER = "v1.22";
+constexpr const char* MARCO_FW_VER = "v1.23";
 
 enum FacePose {
   POSE_SLEEP = 0, POSE_SWEAT, POSE_VIBING, POSE_RAGE, POSE_SLEEPY_STIR,
@@ -112,15 +116,22 @@ int bambuBed = 0;
 int bambuBedTgt = 0;
 bool printDirty = false;
 
+// v1.23: Rearrangeable base tab order (0=Buddy, 1=Macros, 2=Telemetry, 3=Media, 4=GIFs), persisted in NVS
+uint8_t tabOrder[5] = { 0, 1, 2, 3, 4 };
+uint8_t lastIrCmd = 0;
+unsigned long lastIrRepeatMs = 0;
+
 int visiblePageCount() {
   return bambuActive ? 6 : 5;
 }
 
-// Keep GIFs ALWAYS as the very last tab; Print appears 2nd-to-last when active!
+// Keep the user's last tab (default: GIFs) ALWAYS last; Print appears 2nd-to-last when active!
 int pageIdAtSlot(int slot) {
-  if (!bambuActive) return constrain(slot, 0, 4);
-  static const int ORDER_6[6] = { 0, 1, 2, 3, 5, 4 };
-  return ORDER_6[constrain(slot, 0, 5)];
+  if (!bambuActive) return tabOrder[constrain(slot, 0, 4)];
+  int s = constrain(slot, 0, 5);
+  if (s < 4) return tabOrder[s];
+  if (s == 4) return 5; // Print tab
+  return tabOrder[4];   // Always keep user's last tab last
 }
 
 int slotOfPage(int pageId) {
@@ -602,8 +613,45 @@ void loadJoystickPrefs() {
     joySwapXY = prefs.getBool("jswap", false);
     joyInvX   = prefs.getBool("jinvx", false);
     joyInvY   = prefs.getBool("jinvy", false);
+    String ord = prefs.getString("tabord", "");
+    if (ord.length() == 5) {
+      uint8_t cand[5];
+      bool seen[5] = { false, false, false, false, false };
+      bool valid = true;
+      for (int i = 0; i < 5; i++) {
+        int v = ord.charAt(i) - '0';
+        if (v < 0 || v > 4 || seen[v]) { valid = false; break; }
+        seen[v] = true;
+        cand[i] = (uint8_t)v;
+      }
+      if (valid) {
+        for (int i = 0; i < 5; i++) tabOrder[i] = cand[i];
+      }
+    }
     prefs.end();
   }
+}
+
+bool applyTabOrderPrefs(const uint8_t cand[5]) {
+  bool seen[5] = { false, false, false, false, false };
+  for (int i = 0; i < 5; i++) {
+    if (cand[i] > 4 || seen[cand[i]]) return false;
+    seen[cand[i]] = true;
+  }
+  bool changed = false;
+  for (int i = 0; i < 5; i++) {
+    if (tabOrder[i] != cand[i]) changed = true;
+    tabOrder[i] = cand[i];
+  }
+  if (!changed) return false;
+  char buf[6];
+  for (int i = 0; i < 5; i++) buf[i] = (char)('0' + tabOrder[i]);
+  buf[5] = '\0';
+  if (prefs.begin("marco", false)) {
+    prefs.putString("tabord", buf);
+    prefs.end();
+  }
+  return true;
 }
 
 // Returns true if anything changed (only writes flash when it actually changed)
@@ -2668,6 +2716,20 @@ void processSerialJson(const String& line, bool fromWifi = false) {
     return;
   }
 
+  // v1.23: Rearrangeable tab order from Companion {"tabs":[0,1,2,3,4]}
+  if (doc["tabs"].is<JsonArray>()) {
+    JsonArray arr = doc["tabs"].as<JsonArray>();
+    if (arr.size() == 5) {
+      uint8_t cand[5];
+      for (int i = 0; i < 5; i++) cand[i] = (uint8_t)(arr[i].as<int>());
+      if (applyTabOrderPrefs(cand)) {
+        if (!volOverlayActive && (currentPage != 4 || gifCount == 0)) drawTabBar();
+        showToast("Tab order saved!", 1400);
+      }
+    }
+    return;
+  }
+
   // v1.16: Joystick orientation from Companion {"joy":{"swap":b,"invx":b,"invy":b}}
   if (doc["joy"].is<JsonObject>()) {
     JsonObject j = doc["joy"].as<JsonObject>();
@@ -3208,11 +3270,20 @@ void loop() {
     }
   }
 
-  // IR Remote
+  // IR Remote (v1.23: NEC-only + MARK_EXCESS=200 + 35% tolerance + hold-to-repeat on UP/DOWN/LEFT/RIGHT!)
   if (IrReceiver.decode()) {
     bool isRepeat = (IrReceiver.decodedIRData.flags & IRDATA_FLAGS_IS_REPEAT) != 0;
-    if (IrReceiver.decodedIRData.protocol != UNKNOWN && !isRepeat) {
-      handleIrCommand((uint8_t)IrReceiver.decodedIRData.command);
+    if (!isRepeat && IrReceiver.decodedIRData.protocol != UNKNOWN) {
+      lastIrCmd = (uint8_t)IrReceiver.decodedIRData.command;
+      lastIrRepeatMs = now;
+      handleIrCommand(lastIrCmd);
+    } else if (isRepeat && lastIrCmd != 0 && (now - lastIrRepeatMs >= 130)) {
+      const char* rk = decodeLafvinKey(lastIrCmd);
+      if (strcmp(rk, "UP") == 0 || strcmp(rk, "DOWN") == 0 ||
+          strcmp(rk, "LEFT") == 0 || strcmp(rk, "RIGHT") == 0) {
+        lastIrRepeatMs = now;
+        handleIrCommand(lastIrCmd);
+      }
     }
     IrReceiver.resume();
   }

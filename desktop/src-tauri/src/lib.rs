@@ -161,6 +161,7 @@ pub struct SharedApp {
     pub sync_buzzer: AtomicBool,
     pub sync_joystick: AtomicBool,
     pub sync_fonts: AtomicBool,
+    pub sync_tabs: AtomicBool,
     pub sync_bambu: AtomicBool,
     pub bambu_reconnect: AtomicBool,
     pub fast_media_sync: AtomicBool, // BUG-14 FIX: Immediate media re-poll after PLAY_PAUSE/NEXT/PREV!
@@ -247,6 +248,15 @@ fn build_fonts_packet(cfg: &MarcoConfig) -> String {
             }
         })
     )
+}
+
+fn build_tabs_packet(cfg: &MarcoConfig) -> String {
+    let ord = if cfg.tab_order.len() == 5 {
+        cfg.tab_order.clone()
+    } else {
+        vec![0, 1, 2, 3, 4]
+    };
+    format!("{}\n", json!({ "tabs": ord }))
 }
 
 const MARCO_TCP_PORT: u16 = 38420;
@@ -570,6 +580,7 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                     let _ = port.write_all(build_fonts_packet(&cfg_now).as_bytes());
                     let _ = port.write_all(build_buzzer_packet(&cfg_now).as_bytes());
                     let _ = port.write_all(build_joystick_packet(&cfg_now).as_bytes());
+                    let _ = port.write_all(build_tabs_packet(&cfg_now).as_bytes());
                     let _ = port.write_all(b"{\"gif_ls\":true}\n");
                     let _ = port.write_all(b"{\"fw_ver\":1}\n");
                     let _ = port.write_all(b"{\"wifi_info\":true}\n");
@@ -755,6 +766,12 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                             let _ = port.write_all(build_fonts_packet(&cfg_now).as_bytes());
                             last_media_bmp_key = None;
                             shared.push_log(&app, "Synced Marco screen fonts live!".into());
+                        }
+                        if shared.sync_tabs.swap(false, Ordering::Relaxed) {
+                            let cfg_now = shared.config.lock().unwrap().clone();
+                            let _ = port.write_all(build_tabs_packet(&cfg_now).as_bytes());
+                            let _ = port.flush();
+                            shared.push_log(&app, "Synced Marco tab order live!".into());
                         }
                         if shared.sync_buzzer.swap(false, Ordering::Relaxed) {
                             let cfg_now = shared.config.lock().unwrap().clone();
@@ -1262,6 +1279,9 @@ fn save_config(cfg: MarcoConfig, shared: State<Arc<SharedApp>>) -> Result<(), St
         }
         if cfg.joystick != old.joystick {
             shared.sync_joystick.store(true, Ordering::Relaxed);
+        }
+        if cfg.tab_order != old.tab_order {
+            shared.sync_tabs.store(true, Ordering::Relaxed);
         }
     }
     Ok(())
@@ -1803,6 +1823,7 @@ pub fn run() {
         sync_buzzer: AtomicBool::new(false),
         sync_joystick: AtomicBool::new(false),
         sync_fonts: AtomicBool::new(false),
+        sync_tabs: AtomicBool::new(false),
         sync_bambu: AtomicBool::new(false),
         bambu_reconnect: AtomicBool::new(false),
         fast_media_sync: AtomicBool::new(false),

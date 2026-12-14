@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
   Cpu,
   Download,
@@ -70,6 +72,14 @@ interface SettingsModalProps {
   onRefreshPorts: () => void;
   onClose: () => void;
 }
+
+const TAB_META: Record<number, { name: string; desc: string }> = {
+  0: { name: "Buddy", desc: "Animated chibi Desk Buddy & live face" },
+  1: { name: "Macros", desc: "10 programmable shortcut tiles" },
+  2: { name: "Telemetry", desc: "CPU, GPU, RAM & network speed" },
+  3: { name: "Media", desc: "Now Playing & playback controls" },
+  4: { name: "GIFs", desc: "Full-screen animated GIF gallery" },
+};
 
 const FONT_ZONES: { key: keyof MarcoFonts; label: string; desc: string; choices: string[] }[] = [
   { key: "tab",        label: "Top Tab Bar",       desc: "Buddy | Macros | Telemetry | Media", choices: ["Small", "Normal", "Bold"] },
@@ -407,61 +417,128 @@ export function SettingsModal({
             </>
           )}
 
-          {/* FB-24: Per-Element Marco 3.5" Screen Typography Customizer! */}
+          {/* FB-24 + v1.23: Marco 3.5" Screen Tab Order & Typography Customizer! */}
           {tab === "display" && (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="text-sm font-semibold text-zinc-100">Marco 3.5&quot; Screen Typography</div>
-                  <div className="text-xs text-zinc-400 mt-0.5">
-                    Independently adjust font size &amp; boldness for each section on Marco&apos;s screen (live sync, zero re-flash!).
+            <div className="space-y-5">
+              {/* Rearrangeable Tab Order */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-sm font-semibold text-zinc-100">Marco Tab Order</div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Rearrange Marco&apos;s 5 tabs live (saved on ESP32). Dynamic <strong className="text-zinc-200">Print</strong> tab appears 2nd-to-last while printing.
+                    </div>
                   </div>
+                  <button
+                    onClick={() => onUpdateConfig({ ...config, tab_order: [0, 1, 2, 3, 4] })}
+                    className="flex items-center gap-1 text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer shrink-0"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Reset
+                  </button>
                 </div>
-                <button
-                  onClick={() =>
-                    onUpdateConfig({
-                      ...config,
-                      fonts: { tab: 1, macro_tile: 1, telemetry: 1, media: 1, status: 1 },
-                    })
-                  }
-                  className="flex items-center gap-1 text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer shrink-0"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" /> Reset
-                </button>
+
+                <div className="space-y-1.5">
+                  {(config.tab_order?.length === 5 ? config.tab_order : [0, 1, 2, 3, 4]).map((pageId, idx, arr) => {
+                    const info = TAB_META[pageId] || { name: `Tab ${pageId}`, desc: "" };
+                    const move = (dir: -1 | 1) => {
+                      const target = idx + dir;
+                      if (target < 0 || target >= arr.length) return;
+                      const next = [...arr];
+                      [next[idx], next[target]] = [next[target], next[idx]];
+                      onUpdateConfig({ ...config, tab_order: next });
+                    };
+                    return (
+                      <div
+                        key={pageId}
+                        className="px-3.5 py-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="w-5 h-5 rounded-md bg-sky-500/15 text-sky-400 text-[11px] font-bold flex items-center justify-center shrink-0">
+                            {idx + 1}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-zinc-100">{info.name}</div>
+                            <div className="text-[11px] text-zinc-500 truncate">{info.desc}</div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            disabled={idx === 0}
+                            onClick={() => move(-1)}
+                            title="Move left / earlier"
+                            className="p-1.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-30 text-zinc-400 transition-colors cursor-pointer"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            disabled={idx === arr.length - 1}
+                            onClick={() => move(1)}
+                            title="Move right / later"
+                            className="p-1.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-30 text-zinc-400 transition-colors cursor-pointer"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
-              {FONT_ZONES.map((z) => {
-                const curVal = config.fonts?.[z.key] ?? 1;
-                return (
-                  <div
-                    key={z.key}
-                    className="p-3.5 rounded-xl border border-zinc-800 bg-zinc-950/60 flex items-center justify-between gap-3"
-                  >
-                    <div>
-                      <div className="text-xs font-semibold text-zinc-100">{z.label}</div>
-                      <div className="text-[11px] text-zinc-500">{z.desc}</div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {z.choices.map((label, idx) => {
-                        const active = curVal === idx;
-                        return (
-                          <button
-                            key={label}
-                            onClick={() => setFontZone(z.key, idx)}
-                            className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
-                              active
-                                ? "border-sky-500 bg-sky-500/15 text-sky-300"
-                                : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        );
-                      })}
+              <div className="space-y-3 pt-2 border-t border-zinc-800/80">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-sm font-semibold text-zinc-100">Marco 3.5&quot; Screen Typography</div>
+                    <div className="text-xs text-zinc-400 mt-0.5">
+                      Independently adjust font size &amp; boldness for each section on Marco&apos;s screen (live sync, zero re-flash!).
                     </div>
                   </div>
-                );
-              })}
+                  <button
+                    onClick={() =>
+                      onUpdateConfig({
+                        ...config,
+                        fonts: { tab: 1, macro_tile: 1, telemetry: 1, media: 1, status: 1 },
+                      })
+                    }
+                    className="flex items-center gap-1 text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer shrink-0"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Reset
+                  </button>
+                </div>
+
+                {FONT_ZONES.map((z) => {
+                  const curVal = config.fonts?.[z.key] ?? 1;
+                  return (
+                    <div
+                      key={z.key}
+                      className="p-3.5 rounded-xl border border-zinc-800 bg-zinc-950/60 flex items-center justify-between gap-3"
+                    >
+                      <div>
+                        <div className="text-xs font-semibold text-zinc-100">{z.label}</div>
+                        <div className="text-[11px] text-zinc-500">{z.desc}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {z.choices.map((label, idx) => {
+                          const active = curVal === idx;
+                          return (
+                            <button
+                              key={label}
+                              onClick={() => setFontZone(z.key, idx)}
+                              className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                                active
+                                  ? "border-sky-500 bg-sky-500/15 text-sky-300"
+                                  : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 

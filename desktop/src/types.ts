@@ -74,6 +74,7 @@ export interface MarcoConfig {
   joystick: JoystickCfg;
   wifi: WifiCfg;
   bambu: BambuCfg;
+  tab_order: number[];
   knob_action: MacroSlot;
   macros: MacroSlot[];
 }
