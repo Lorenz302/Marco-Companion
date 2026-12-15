@@ -31,7 +31,7 @@
 #include <Preferences.h>
 using fs::File;
 
-constexpr const char* MARCO_FW_VER = "v1.25";
+constexpr const char* MARCO_FW_VER = "v1.26";
 
 enum FacePose {
   POSE_SLEEP = 0, POSE_SWEAT, POSE_VIBING, POSE_RAGE, POSE_SLEEPY_STIR,
@@ -490,6 +490,18 @@ bool wifiWasConnected = false;
 unsigned long wifiAttemptStartMs = 0;
 unsigned long lastUdpBeaconMs = 0;
 String wifiBuf;
+
+void resetWifiClient(const char* reason = nullptr) {
+  if (reason != nullptr) {
+    Serial.printf("[WIFI] resetWifiClient (%s) authed=%d connected=%d heap=%u\n",
+                  reason, (int)wifiClientAuthed, (int)wifiClient.connected(), (unsigned)ESP.getFreeHeap());
+  }
+  wifiClient.stop();
+  wifiClientAuthed = false;
+  activeLinkIsWifi = false;
+  wifiBuf = "";
+  lastUdpBeaconMs = 0; // Resume UDP LAN discovery beacons immediately
+}
 
 void sendJsonLine(const String& line) {
   if (activeLinkIsWifi && wifiClient && wifiClient.connected() && wifiClientAuthed) {
@@ -2111,6 +2123,11 @@ void redrawAll() {
 }
 
 void handleDisconnect() {
+  Serial.printf("[WIFI] handleDisconnect pcConnected=%d activeWifi=%d authed=%d\n",
+                (int)pcConnected, (int)activeLinkIsWifi, (int)wifiClientAuthed);
+  if (activeLinkIsWifi || wifiClientAuthed) {
+    resetWifiClient("handleDisconnect");
+  }
   pcConnected  = false;
   cpuPct       = 0;
   cpuTemp      = 0;
@@ -2345,11 +2362,14 @@ void processSerialJson(const String& line, bool fromWifi = false) {
         activeLinkIsWifi = true;
         pcConnected = true;
         lastPacketMs = millis();
+        Serial.printf("[WIFI] auth OK from %s (heap=%u)\n",
+                      wifiClient.remoteIP().toString().c_str(), (unsigned)ESP.getFreeHeap());
         sendJsonf("{\"auth_ok\":true,\"fw\":\"%s\",\"id\":\"%s\",\"ip\":\"%s\",\"rssi\":%d}\n",
                   MARCO_FW_VER, marcoDeviceId.c_str(), WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
         emitWifiInfo();
         statusDirty = true;
       } else {
+        Serial.println("[WIFI] auth FAILED (token mismatch)");
         if (wifiClient && wifiClient.connected()) {
           wifiClient.println("{\"auth_ok\":false,\"err\":\"Unauthorized PC\"}");
           wifiClient.flush();
@@ -2357,6 +2377,7 @@ void processSerialJson(const String& line, bool fromWifi = false) {
         }
       }
     } else if (wifiClient && wifiClient.connected()) {
+      Serial.println("[WIFI] auth FAILED (missing auth key)");
       wifiClient.println("{\"auth_ok\":false,\"err\":\"Auth required\"}");
       wifiClient.flush();
       wifiClient.stop();
@@ -2368,9 +2389,8 @@ void processSerialJson(const String& line, bool fromWifi = false) {
 
   if (doc["event"].is<const char*>() && strcmp(doc["event"].as<const char*>(), "PC_BYE") == 0) {
     handleDisconnect();
-    if (fromWifi && wifiClient && wifiClient.connected()) {
-      wifiClient.stop();
-      wifiClientAuthed = false;
+    if (fromWifi) {
+      resetWifiClient("PC_BYE");
     }
     return;
   }
@@ -2584,6 +2604,12 @@ void processSerialJson(const String& line, bool fromWifi = false) {
   if (!doc["vol_toast"].isNull()) {
     int v = doc["vol_toast"].as<int>();
     showVolumeOverlay(v);
+    return;
+  }
+
+  // v1.26: Lightweight Wi-Fi keepalive ping/pong (lets Companion detect half-open TCP drops fast)
+  if (!doc["ping"].isNull()) {
+    sendJsonLine("{\"pong\":1}");
     return;
   }
 
@@ -3051,6 +3077,8 @@ void updateWifi(unsigned long now) {
         wifiServer.setNoDelay(true);
         wifiServerStarted = true;
       }
+      Serial.printf("[WIFI] STA connected: %s ip=%s rssi=%d heap=%u\n",
+                    WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(), (unsigned)ESP.getFreeHeap());
       if (!otaActive) {
         showToast("Wi-Fi: " + WiFi.localIP().toString(), 2200);
       }
@@ -3063,20 +3091,30 @@ void updateWifi(unsigned long now) {
     if (wifiServerStarted && wifiServer.hasClient()) {
       WiFiClient incoming = wifiServer.available();
       if (incoming) {
-        if (wifiClient && wifiClient.connected()) {
+        bool currentHealthy = wifiClient && wifiClient.connected() && wifiClientAuthed &&
+                              pcConnected && (now >= lastPacketMs) && ((now - lastPacketMs) < 6000);
+        if (currentHealthy) {
+          Serial.printf("[WIFI] ignoring extra TCP client from %s (active session healthy)\n",
+                        incoming.remoteIP().toString().c_str());
+          incoming.stop();
+        } else {
           wifiClient.stop();
+          wifiClient = incoming;
+          wifiClient.setNoDelay(true);
+          wifiClient.setTimeout(1);
+          wifiClientAuthed = false;
+          wifiClientAuthDeadline = now + 3500;
+          wifiBuf = "";
+          Serial.printf("[WIFI] TCP client accepted from %s (heap=%u)\n",
+                        wifiClient.remoteIP().toString().c_str(), (unsigned)ESP.getFreeHeap());
         }
-        wifiClient = incoming;
-        wifiClient.setNoDelay(true);
-        wifiClientAuthed = false;
-        wifiClientAuthDeadline = now + 3500;
-        wifiBuf = "";
       }
     }
 
     // Pump incoming TCP lines
     if (wifiClient && wifiClient.connected()) {
       if (!wifiClientAuthed && now > wifiClientAuthDeadline) {
+        Serial.println("[WIFI] TCP client auth deadline expired -> stop");
         wifiClient.stop();
       } else {
         while (wifiClient.available()) {
@@ -3091,8 +3129,9 @@ void updateWifi(unsigned long now) {
         }
       }
     } else if (wifiClientAuthed) {
-      wifiClientAuthed = false;
-      if (activeLinkIsWifi && pcConnected) {
+      bool wasActiveWifi = (activeLinkIsWifi && pcConnected);
+      resetWifiClient("socket_closed");
+      if (wasActiveWifi) {
         handleDisconnect();
       }
     }
@@ -3112,9 +3151,14 @@ void updateWifi(unsigned long now) {
     if (wifiWasConnected) {
       wifiWasConnected = false;
       wifiAttemptStartMs = now;
-      if (wifiClient && wifiClient.connected()) wifiClient.stop();
-      if (wifiClientAuthed && activeLinkIsWifi && pcConnected) {
-        wifiClientAuthed = false;
+      Serial.printf("[WIFI] STA disconnected (status=%d)\n", (int)WiFi.status());
+      bool wasActiveWifi = (activeLinkIsWifi && pcConnected);
+      resetWifiClient("wifi_lost");
+      if (wifiServerStarted) {
+        wifiServer.end();
+        wifiServerStarted = false;
+      }
+      if (wasActiveWifi) {
         handleDisconnect();
       }
     }

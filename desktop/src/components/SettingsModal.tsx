@@ -10,6 +10,7 @@ import {
   EyeOff,
   FolderOpen,
   Gamepad2,
+  Info,
   Loader2,
   Monitor,
   Moon,
@@ -43,6 +44,7 @@ interface SettingsModalProps {
   config: MarcoConfig;
   ports: string[];
   connected: boolean;
+  appVersion: string;
   fwVer: string;
   otaProgress: OtaProgressEvent | null;
   otaStatusMsg: string | null;
@@ -66,7 +68,7 @@ interface SettingsModalProps {
   gpuTemp: number;
   installingPawnIo: boolean;
   onInstallPawnIo: () => void;
-  initialTab?: "appearance" | "display" | "general" | "addons";
+  initialTab?: "appearance" | "display" | "general" | "addons" | "about";
   onUpdateConfig: (next: MarcoConfig) => void;
   onToggleAutoStart: (enabled: boolean) => void;
   onRefreshPorts: () => void;
@@ -93,6 +95,7 @@ export function SettingsModal({
   config,
   ports,
   connected,
+  appVersion,
   fwVer,
   otaProgress,
   otaStatusMsg,
@@ -122,7 +125,7 @@ export function SettingsModal({
   onRefreshPorts,
   onClose,
 }: SettingsModalProps) {
-  const [tab, setTab] = useState<"appearance" | "display" | "general" | "addons">(initialTab);
+  const [tab, setTab] = useState<"appearance" | "display" | "general" | "addons" | "about">(initialTab);
   const [ssidInput, setSsidInput] = useState("");
   const [passInput, setPassInput] = useState("");
   const [showPass, setShowPass] = useState(false);
@@ -202,6 +205,17 @@ export function SettingsModal({
           >
             <Puzzle className="w-3.5 h-3.5" />
             Add-ons
+          </button>
+          <button
+            onClick={() => setTab("about")}
+            className={`flex items-center gap-1.5 px-3 py-2.5 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+              tab === "about"
+                ? "border-sky-500 text-sky-400"
+                : "border-transparent text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Info className="w-3.5 h-3.5" />
+            About
           </button>
         </div>
 
@@ -1188,6 +1202,57 @@ export function SettingsModal({
                       Native zero-overhead AMD RX 6650 XT temperature (`atiadlxx.dll`) + Windows PDH utilization.
                     </div>
                   </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "about" && (
+            <div className="space-y-4">
+              <div className="p-4 rounded-xl border border-zinc-800 bg-zinc-950/60 flex items-center gap-4">
+                <img
+                  src="/avatar.png"
+                  alt="Marco Companion"
+                  className="w-14 h-14 rounded-2xl border border-zinc-700 object-cover bg-zinc-800 shrink-0"
+                />
+                <div>
+                  <div className="text-base font-bold text-zinc-100">Marco Companion</div>
+                  <div className="text-xs text-zinc-400 mt-0.5">
+                    Desktop companion for Marco — DIY ESP32 3.5&quot; Smart Deck &amp; Desk Buddy
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 divide-y divide-zinc-800/80 text-xs">
+                <div className="flex items-center justify-between px-4 py-3">
+                  <span className="text-zinc-400">Companion App Version</span>
+                  <span className="font-mono font-semibold text-sky-400">
+                    {appVersion ? `v${appVersion}` : "—"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between px-4 py-3">
+                  <span className="text-zinc-400">Marco Firmware Version</span>
+                  <span className="font-mono font-semibold text-zinc-200">
+                    {fwVer || "Not connected"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between px-4 py-3">
+                  <span className="text-zinc-400">Active Connection</span>
+                  <span className="font-mono text-zinc-200">
+                    {connected
+                      ? transport === "wifi"
+                        ? `Wi-Fi (${wifiIp || "Connected"})`
+                        : `USB (${config.port})`
+                      : "Offline"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between px-4 py-3">
+                  <span className="text-zinc-400">Author</span>
+                  <span className="text-zinc-200 font-medium">Lorenz302</span>
+                </div>
+                <div className="flex items-center justify-between px-4 py-3">
+                  <span className="text-zinc-400">Repository</span>
+                  <span className="font-mono text-zinc-300">github.com/Lorenz302/Marco-Companion</span>
                 </div>
               </div>
             </div>

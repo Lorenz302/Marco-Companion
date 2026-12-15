@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -171,10 +172,11 @@ export function App() {
   const [ports, setPorts] = useState<string[]>(["COM10"]);
   const [logs, setLogs] = useState<string[]>([]);
   const [autoStart, setAutoStart] = useState(false);
+  const [appVersion, setAppVersion] = useState("");
   const [autoStartError, setAutoStartError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"buddy" | "macros" | "telemetry" | "media" | "gifs" | "logs">("buddy");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"appearance" | "display" | "general" | "addons">("appearance");
+  const [settingsTab, setSettingsTab] = useState<"appearance" | "display" | "general" | "addons" | "about">("appearance");
   const [savedBanner, setSavedBanner] = useState(false);
   const [recordingIdx, setRecordingIdx] = useState<number | null>(null);
   const [recMods, setRecMods] = useState<Set<ModKey>>(new Set());
@@ -202,12 +204,13 @@ export function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [cfg, st, pList, initLogs, autoS] = await Promise.all([
+        const [cfg, st, pList, initLogs, autoS, ver] = await Promise.all([
           invoke<MarcoConfig>("get_config"),
           invoke<LiveState>("get_state"),
           invoke<string[]>("list_serial_ports"),
           invoke<string[]>("get_logs"),
           invoke<boolean>("get_auto_start"),
+          getVersion().catch(() => ""),
         ]);
         const safeCfg: MarcoConfig = {
           ...DEFAULT_CONFIG,
@@ -229,6 +232,7 @@ export function App() {
         setPorts(pList.length ? pList : [safeCfg.port]);
         setLogs(initLogs);
         setAutoStart(autoS);
+        if (ver) setAppVersion(ver);
         applyThemeToDocument(safeCfg.theme_mode, safeCfg.bg_color, safeCfg.accent_color, safeCfg.ui_scale);
       } catch (e) {
         console.error(e);
@@ -337,7 +341,7 @@ export function App() {
     }
   };
 
-  const openSettingsAt = (tab: "appearance" | "display" | "general" | "addons") => {
+  const openSettingsAt = (tab: "appearance" | "display" | "general" | "addons" | "about") => {
     setSettingsTab(tab);
     setSettingsOpen(true);
   };
@@ -475,9 +479,14 @@ export function App() {
                   state.port
                 )}
               </span>
-              <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[11px] text-zinc-400">
-                {state.fw_ver || "v1.4.0"}
-              </span>
+              {state.fw_ver && (
+                <span
+                  title="Marco ESP32 Firmware Version"
+                  className="px-1.5 py-0.5 rounded bg-zinc-800 text-[11px] text-zinc-400"
+                >
+                  FW {state.fw_ver}
+                </span>
+              )}
               <span
                 className={`text-xs font-semibold ${
                   state.connected ? "text-emerald-400" : "text-amber-400"
@@ -1612,6 +1621,7 @@ export function App() {
           config={config}
           ports={ports}
           connected={state.connected}
+          appVersion={appVersion}
           fwVer={state.fw_ver}
           otaProgress={otaProgress}
           otaStatusMsg={otaStatusMsg}

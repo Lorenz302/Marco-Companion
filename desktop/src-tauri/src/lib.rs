@@ -324,24 +324,32 @@ fn generate_pair_token() -> String {
 
 fn start_udp_discovery_listener(shared: Arc<SharedApp>) {
     thread::spawn(move || {
-        let Ok(sock) = UdpSocket::bind(("0.0.0.0", MARCO_UDP_PORT)) else {
-            return;
-        };
-        let _ = sock.set_read_timeout(Some(Duration::from_millis(800)));
         let mut buf = [0u8; 512];
         while !shared.shutdown_requested.load(Ordering::Relaxed) {
-            if let Ok((n, src)) = sock.recv_from(&mut buf) {
-                if let Ok(text) = std::str::from_utf8(&buf[..n]) {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-                        if let Some(id) = val.get("marco_id").and_then(|v| v.as_str()) {
-                            let ip = val
-                                .get("ip")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| src.ip().to_string());
-                            if let Ok(mut guard) = shared.discovered_marco.lock() {
-                                *guard = Some((id.to_string(), ip, Instant::now()));
+            let Ok(sock) = UdpSocket::bind(("0.0.0.0", MARCO_UDP_PORT)) else {
+                for _ in 0..30 {
+                    if shared.shutdown_requested.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                continue;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(800)));
+            while !shared.shutdown_requested.load(Ordering::Relaxed) {
+                if let Ok((n, src)) = sock.recv_from(&mut buf) {
+                    if let Ok(text) = std::str::from_utf8(&buf[..n]) {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+                            if let Some(id) = val.get("marco_id").and_then(|v| v.as_str()) {
+                                let ip = val
+                                    .get("ip")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| src.ip().to_string());
+                                if let Ok(mut guard) = shared.discovered_marco.lock() {
+                                    *guard = Some((id.to_string(), ip, Instant::now()));
+                                }
                             }
                         }
                     }
@@ -393,7 +401,7 @@ fn connect_marco_wifi(ip: &str, token: &str) -> Result<MarcoLink, String> {
             }
         }
         Ok(_) => Err("Marco closed Wi-Fi connection during auth".into()),
-        Err(e) => Err(format!("Wi-Fi auth timed out: {}", e)),
+        Err(e) => Err(format!("Wi-Fi auth failed: {}", e)),
     }
 }
 
@@ -472,6 +480,7 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
             artist: "".into(),
             playing: false,
         };
+        let mut last_err_log: Option<(String, Instant)> = None;
 
         while !shared.shutdown_requested.load(Ordering::Relaxed) {
             shared.reconnect_requested.store(false, Ordering::Relaxed);
@@ -559,6 +568,7 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
 
             match link_res {
                 Ok(mut port) => {
+                    last_err_log = None;
                     let is_wifi = port.is_wifi();
                     let link_label = port.label();
 
@@ -593,6 +603,9 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                     let _ = port.flush();
 
                     let mut last_send = Instant::now() - Duration::from_secs(2);
+                    let mut last_rx = Instant::now();
+                    let mut last_ping = Instant::now();
+                    let mut pong_seen = false;
                     let mut fast_sync_due: Option<Instant> = None;
                     let mut last_media_bmp_key: Option<(String, String, u8, bool)> = None;
                     let mut line_buf = String::new();
@@ -834,9 +847,12 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                         line_buf.clear();
                         match port.read_line(&mut line_buf) {
                             Ok(n) if n > 0 => {
+                                last_rx = Instant::now();
                                 let trimmed = line_buf.trim();
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                                    if let Some(log_msg) = val.get("log").and_then(|l| l.as_str()) {
+                                    if val.get("pong").is_some() {
+                                        pong_seen = true;
+                                    } else if let Some(log_msg) = val.get("log").and_then(|l| l.as_str()) {
                                         shared.push_log(&app, log_msg.to_string());
                                     } else if let Some(wi) = val.get("wifi_info").and_then(|w| w.as_object()) {
                                         let paired = wi.get("paired").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1114,6 +1130,22 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                             }
                         }
 
+                        // Wi-Fi keepalive ping/pong: detect silent half-open TCP drops (e.g. Ethernet unplug) within ~12s
+                        if is_wifi && !gif_uploading_now {
+                            if last_ping.elapsed() >= Duration::from_secs(4) {
+                                last_ping = Instant::now();
+                                if port.write_all(b"{\"ping\":1}\n").is_err() {
+                                    shared.push_log(&app, "Wi-Fi keepalive write failed -> reconnecting...".into());
+                                    break;
+                                }
+                                let _ = port.flush();
+                            }
+                            if pong_seen && last_rx.elapsed() > Duration::from_secs(12) {
+                                shared.push_log(&app, "Wi-Fi connection lost -> reconnecting...".into());
+                                break;
+                            }
+                        }
+
                         if !gif_uploading_now && last_send.elapsed() >= Duration::from_secs(1) {
                             last_send = Instant::now();
                             let snap = telemetry.sample();
@@ -1151,7 +1183,13 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                             });
 
                             if port.write_all(format!("{}\n", payload).as_bytes()).is_err() {
-                                shared.push_log(&app, "Serial write failed -> reconnecting...".into());
+                                shared.push_log(
+                                    &app,
+                                    format!(
+                                        "{} write failed -> reconnecting...",
+                                        if is_wifi { "Wi-Fi" } else { "Serial" }
+                                    ),
+                                );
                                 break;
                             }
                             let media_font_lvl = shared.config.lock().unwrap().fonts.media;
@@ -1197,7 +1235,14 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                     }
                 }
                 Err(e) => {
-                    shared.push_log(&app, e);
+                    let should_log = match &last_err_log {
+                        Some((prev, when)) => prev != &e || when.elapsed() >= Duration::from_secs(30),
+                        None => true,
+                    };
+                    if should_log {
+                        shared.push_log(&app, e.clone());
+                        last_err_log = Some((e, Instant::now()));
+                    }
                 }
             }
 
