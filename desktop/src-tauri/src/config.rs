@@ -93,17 +93,57 @@ impl Default for WifiCfg {
     }
 }
 
-// v1.4.0: Bambu Lab A1 local LAN MQTT print monitor
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_bambu_mode() -> String {
+    "cloud".to_string()
+}
+
+fn default_bambu_region() -> String {
+    "us".to_string()
+}
+
+// v1.4.0: Bambu Lab A1 Cloud / Local LAN MQTT print monitor
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BambuCfg {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_bambu_mode")]
+    pub mode: String, // "cloud" | "lan"
+    #[serde(default = "default_bambu_region")]
+    pub region: String, // "us" | "cn"
+    #[serde(default)]
+    pub cloud_email: String,
+    #[serde(default)]
+    pub cloud_uid: String,
+    #[serde(default)]
+    pub cloud_token: String,
+    #[serde(default)]
+    pub cloud_token_exp: i64,
+    #[serde(default)]
+    pub device_name: String,
     #[serde(default)]
     pub ip: String,
     #[serde(default)]
     pub serial: String,
     #[serde(default)]
     pub access_code: String,
+}
+
+impl Default for BambuCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: default_bambu_mode(),
+            region: default_bambu_region(),
+            cloud_email: String::new(),
+            cloud_uid: String::new(),
+            cloud_token: String::new(),
+            cloud_token_exp: 0,
+            device_name: String::new(),
+            ip: String::new(),
+            serial: String::new(),
+            access_code: String::new(),
+        }
+    }
 }
 
 fn default_tab_order() -> Vec<u8> {
@@ -179,11 +219,114 @@ pub fn config_path() -> PathBuf {
     base.join("MarcoCompanion").join("config.json")
 }
 
+const DPAPI_PREFIX: &str = "dpapi:";
+
+fn dpapi_protect(plain: &str) -> Option<String> {
+    if plain.is_empty() {
+        return Some(String::new());
+    }
+    if plain.starts_with(DPAPI_PREFIX) {
+        return Some(plain.to_string());
+    }
+    use base64::Engine;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let mut bytes = plain.as_bytes().to_vec();
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .is_ok()
+    };
+    if !ok || out_blob.pbData.is_null() || out_blob.cbData == 0 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(slice);
+    unsafe {
+        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+    }
+    Some(format!("{}{}", DPAPI_PREFIX, encoded))
+}
+
+fn dpapi_unprotect(stored: &str) -> Option<String> {
+    if stored.is_empty() {
+        return Some(String::new());
+    }
+    let Some(b64) = stored.strip_prefix(DPAPI_PREFIX) else {
+        return Some(stored.to_string());
+    };
+    use base64::Engine;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let mut encrypted = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: encrypted.len() as u32,
+        pbData: encrypted.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .is_ok()
+    };
+    if !ok || out_blob.pbData.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let plain = String::from_utf8(slice.to_vec()).ok();
+    unsafe {
+        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+    }
+    plain
+}
+
 pub fn load_config() -> MarcoConfig {
     let path = config_path();
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<MarcoConfig>(&raw) {
             let mut changed = false;
+            if !cfg.bambu.cloud_token.is_empty() {
+                if cfg.bambu.cloud_token.starts_with(DPAPI_PREFIX) {
+                    cfg.bambu.cloud_token =
+                        dpapi_unprotect(&cfg.bambu.cloud_token).unwrap_or_default();
+                } else {
+                    // Auto-migrate legacy plaintext token to Windows DPAPI encryption
+                    changed = true;
+                }
+            }
+            if !cfg.bambu.access_code.is_empty() {
+                if cfg.bambu.access_code.starts_with(DPAPI_PREFIX) {
+                    cfg.bambu.access_code =
+                        dpapi_unprotect(&cfg.bambu.access_code).unwrap_or_default();
+                } else {
+                    changed = true;
+                }
+            }
             if cfg.baud == 115200 {
                 cfg.baud = 460800;
                 changed = true;
@@ -211,7 +354,18 @@ pub fn save_config(cfg: &MarcoConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let mut disk_cfg = cfg.clone();
+    if !disk_cfg.bambu.cloud_token.is_empty() {
+        if let Some(enc) = dpapi_protect(&disk_cfg.bambu.cloud_token) {
+            disk_cfg.bambu.cloud_token = enc;
+        }
+    }
+    if !disk_cfg.bambu.access_code.is_empty() {
+        if let Some(enc) = dpapi_protect(&disk_cfg.bambu.access_code) {
+            disk_cfg.bambu.access_code = enc;
+        }
+    }
+    let text = serde_json::to_string_pretty(&disk_cfg).map_err(|e| e.to_string())?;
     fs::write(&path, text).map_err(|e| e.to_string())
 }
 

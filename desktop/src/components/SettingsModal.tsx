@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  Cloud,
   Cpu,
   Download,
   Eye,
@@ -12,6 +13,7 @@ import {
   Gamepad2,
   Info,
   Loader2,
+  LogOut,
   Monitor,
   Moon,
   Palette,
@@ -31,7 +33,16 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import type { BambuState, ConnectionMode, MarcoConfig, MarcoFonts, OtaProgressEvent, ThemeMode } from "../types";
+import type {
+  BambuDevice,
+  BambuLoginResult,
+  BambuState,
+  ConnectionMode,
+  MarcoConfig,
+  MarcoFonts,
+  OtaProgressEvent,
+  ThemeMode,
+} from "../types";
 import {
   ACCENT_PRESETS,
   BG_PRESETS,
@@ -130,6 +141,12 @@ export function SettingsModal({
   const [passInput, setPassInput] = useState("");
   const [showPass, setShowPass] = useState(false);
   const [showBambuCode, setShowBambuCode] = useState(false);
+  const [bambuManualToken, setBambuManualToken] = useState("");
+  const [showManualToken, setShowManualToken] = useState(false);
+  const [bambuAuthBusy, setBambuAuthBusy] = useState(false);
+  const [bambuAuthMsg, setBambuAuthMsg] = useState<string | null>(null);
+  const [bambuAuthErr, setBambuAuthErr] = useState(false);
+  const [bambuDevices, setBambuDevices] = useState<BambuDevice[]>([]);
   const [wifiMsg, setWifiMsg] = useState<string | null>(null);
   const [wifiErr, setWifiErr] = useState(false);
   const [pairingBusy, setPairingBusy] = useState(false);
@@ -142,6 +159,116 @@ export function SettingsModal({
     onUpdateConfig({ ...config, fonts: { ...config.fonts, [key]: val } });
 
   const scaleFillPct = ((config.ui_scale - 90) / (130 - 90)) * 100;
+
+  const bambuMode: "cloud" | "lan" = config.bambu.mode === "lan" ? "lan" : "cloud";
+  const bambuSignedIn = Boolean(config.bambu.cloud_token && config.bambu.cloud_uid);
+
+  const bambuTokenExpiry = (() => {
+    if (!bambuSignedIn) return null;
+    let expSecs = config.bambu.cloud_token_exp || 0;
+    if (!expSecs) {
+      const tok = config.bambu.cloud_token?.trim();
+      if (tok && tok.split(".").length >= 2) {
+        try {
+          const b64 = tok.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+          const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+          const payload = JSON.parse(atob(padded)) as { exp?: number };
+          if (typeof payload.exp === "number" && Number.isFinite(payload.exp)) {
+            expSecs = payload.exp;
+          }
+        } catch {
+          // ignore opaque tokens
+        }
+      }
+    }
+    if (!expSecs) {
+      return {
+        text: "Token encrypted · Sign out & back in once to track expiry date",
+        tone: "muted" as const,
+      };
+    }
+    const expMs = expSecs * 1000;
+    const diffMs = expMs - Date.now();
+    const dateStr = new Date(expMs).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    });
+    if (diffMs <= 0) {
+      return { text: `Session expired (${dateStr}) — please sign in again`, tone: "rose" as const };
+    }
+    const totalMins = Math.floor(diffMs / 60000);
+    const days = Math.floor(totalMins / (60 * 24));
+    const hours = Math.floor((totalMins % (60 * 24)) / 60);
+    const mins = totalMins % 60;
+    const countdown = days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
+    return {
+      text: `Session expires in ${countdown} (${dateStr}) · Encrypted`,
+      tone: days < 7 ? ("amber" as const) : ("muted" as const),
+    };
+  })();
+
+  const handleBambuWebLogin = async () => {
+    setBambuAuthBusy(true);
+    setBambuAuthMsg("Sign in using the Bambu Lab window that just opened...");
+    setBambuAuthErr(false);
+    try {
+      const res = await invoke<BambuLoginResult>("bambu_cloud_web_login", {
+        region: config.bambu.region || "us",
+      });
+      if (res.status === "ok" && res.config) {
+        onUpdateConfig(res.config);
+        setBambuDevices(res.devices || []);
+        setBambuAuthMsg(res.message);
+      }
+    } catch (e) {
+      setBambuAuthErr(true);
+      setBambuAuthMsg(String(e));
+    } finally {
+      setBambuAuthBusy(false);
+    }
+  };
+
+  const handleBambuTokenLogin = async () => {
+    setBambuAuthBusy(true);
+    setBambuAuthMsg(null);
+    setBambuAuthErr(false);
+    try {
+      const res = await invoke<BambuLoginResult>("bambu_cloud_token_login", {
+        token: bambuManualToken.trim(),
+        region: config.bambu.region || "us",
+      });
+      if (res.status === "ok" && res.config) {
+        onUpdateConfig(res.config);
+        setBambuDevices(res.devices || []);
+        setBambuManualToken("");
+        setShowManualToken(false);
+        setBambuAuthMsg(res.message);
+      }
+    } catch (e) {
+      setBambuAuthErr(true);
+      setBambuAuthMsg(String(e));
+    } finally {
+      setBambuAuthBusy(false);
+    }
+  };
+
+  const handleBambuLogout = async () => {
+    setBambuAuthBusy(true);
+    setBambuAuthMsg(null);
+    setBambuAuthErr(false);
+    try {
+      const next = await invoke<MarcoConfig>("bambu_cloud_logout");
+      onUpdateConfig(next);
+      setBambuDevices([]);
+      setBambuAuthMsg("Signed out of Bambu Cloud.");
+    } catch (e) {
+      setBambuAuthErr(true);
+      setBambuAuthMsg(String(e));
+    } finally {
+      setBambuAuthBusy(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
@@ -1055,49 +1182,234 @@ export function SettingsModal({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <input
-                    value={config.bambu.ip}
-                    onChange={(e) =>
-                      onUpdateConfig({ ...config, bambu: { ...config.bambu, ip: e.target.value } })
-                    }
-                    placeholder="Printer IP (e.g. 192.168.1.50)"
-                    className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
-                  />
-                  <input
-                    value={config.bambu.serial}
-                    onChange={(e) =>
-                      onUpdateConfig({ ...config, bambu: { ...config.bambu, serial: e.target.value } })
-                    }
-                    placeholder="Serial Number"
-                    className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
-                  />
-                  <div className="relative flex items-center">
-                    <input
-                      type={showBambuCode ? "text" : "password"}
-                      value={config.bambu.access_code}
+                {/* Mode Switcher: Cloud (keeps Bambu Handy working) vs Local LAN */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px] font-medium">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateConfig({ ...config, bambu: { ...config.bambu, mode: "cloud" } })
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                        bambuMode === "cloud"
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      <Cloud className="w-3 h-3" />
+                      Bambu Cloud
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateConfig({ ...config, bambu: { ...config.bambu, mode: "lan" } })
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                        bambuMode === "lan"
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      <Wifi className="w-3 h-3" />
+                      Local LAN
+                    </button>
+                  </div>
+
+                  {bambuMode === "cloud" && !bambuSignedIn && (
+                    <select
+                      value={config.bambu.region || "us"}
                       onChange={(e) =>
                         onUpdateConfig({
                           ...config,
-                          bambu: { ...config.bambu, access_code: e.target.value },
+                          bambu: { ...config.bambu, region: e.target.value === "cn" ? "cn" : "us" },
                         })
                       }
-                      placeholder="LAN Access Code"
-                      className="w-full pl-3 pr-8 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowBambuCode((v) => !v)}
-                      className="absolute right-2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                      className="px-2 py-1 rounded-lg border border-zinc-800 bg-zinc-900 text-[11px] text-zinc-300 focus:outline-none focus:border-sky-500"
                     >
-                      {showBambuCode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
+                      <option value="us">Global / US</option>
+                      <option value="cn">China (CN)</option>
+                    </select>
+                  )}
                 </div>
 
-                <div className="text-[11px] text-zinc-500">
-                  Find on A1 screen: Settings → LAN Only Mode (IP &amp; Access Code), Settings → Device (Serial Number).
-                </div>
+                {bambuMode === "cloud" ? (
+                  bambuSignedIn ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-zinc-800 bg-zinc-900/70">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-zinc-100 truncate">
+                            {config.bambu.device_name || "Bambu Lab Printer"}{" "}
+                            <span className="font-mono text-[11px] text-zinc-400">
+                              ({config.bambu.serial || "No printer"})
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-zinc-400 truncate">
+                            Signed in as {config.bambu.cloud_email || `u_${config.bambu.cloud_uid}`}
+                          </div>
+                          {bambuTokenExpiry && (
+                            <div
+                              className={`text-[11px] mt-0.5 ${
+                                bambuTokenExpiry.tone === "rose"
+                                  ? "text-rose-400"
+                                  : bambuTokenExpiry.tone === "amber"
+                                    ? "text-amber-400"
+                                    : "text-zinc-500"
+                              }`}
+                            >
+                              {bambuTokenExpiry.text}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={bambuAuthBusy}
+                          onClick={handleBambuLogout}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-xs text-zinc-200 cursor-pointer shrink-0 disabled:opacity-50"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          Sign Out
+                        </button>
+                      </div>
+
+                      {bambuDevices.length > 1 && (
+                        <select
+                          value={config.bambu.serial}
+                          onChange={(e) => {
+                            const dev = bambuDevices.find((d) => d.dev_id === e.target.value);
+                            onUpdateConfig({
+                              ...config,
+                              bambu: {
+                                ...config.bambu,
+                                serial: e.target.value,
+                                device_name: dev?.name || config.bambu.device_name,
+                              },
+                            });
+                          }}
+                          className="w-full px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs text-zinc-100 focus:outline-none focus:border-sky-500"
+                        >
+                          {bambuDevices.map((d) => (
+                            <option key={d.dev_id} value={d.dev_id}>
+                              {d.name} ({d.dev_id}){d.online ? " · Online" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
+                      <div className="text-[11px] text-zinc-500">
+                        Uses Bambu Cloud read-only telemetry — Bambu Handy &amp; Bambu Studio keep working normally.
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          disabled={bambuAuthBusy}
+                          onClick={handleBambuWebLogin}
+                          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-xs font-semibold text-zinc-950 cursor-pointer disabled:opacity-50"
+                        >
+                          {bambuAuthBusy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Cloud className="w-3.5 h-3.5" />
+                          )}
+                          {bambuAuthBusy ? "Waiting for Bambu Lab sign-in..." : "Sign in with Bambu Lab"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowManualToken((v) => !v)}
+                          className="text-[11px] text-zinc-400 hover:text-zinc-200 underline cursor-pointer"
+                        >
+                          {showManualToken ? "Hide manual token" : "Or paste token"}
+                        </button>
+                      </div>
+
+                      <div className="text-[11px] text-zinc-500">
+                        Opens the official Bambu Lab sign-in page (supports Google, Apple, Email &amp; Captcha). Keeps Bambu Handy working normally.
+                      </div>
+
+                      {showManualToken && (
+                        <div className="flex items-center gap-2 pt-1">
+                          <input
+                            type="password"
+                            value={bambuManualToken}
+                            onChange={(e) => setBambuManualToken(e.target.value)}
+                            placeholder="Paste `token` cookie from bambulab.com"
+                            className="flex-1 px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
+                          />
+                          <button
+                            type="button"
+                            disabled={bambuAuthBusy || bambuManualToken.trim().length < 20}
+                            onClick={handleBambuTokenLogin}
+                            className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs text-zinc-100 cursor-pointer disabled:opacity-50"
+                          >
+                            Connect
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )
+                ) : (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        value={config.bambu.ip}
+                        onChange={(e) =>
+                          onUpdateConfig({ ...config, bambu: { ...config.bambu, ip: e.target.value } })
+                        }
+                        placeholder="Printer IP (e.g. 192.168.1.50)"
+                        className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
+                      />
+                      <input
+                        value={config.bambu.serial}
+                        onChange={(e) =>
+                          onUpdateConfig({ ...config, bambu: { ...config.bambu, serial: e.target.value } })
+                        }
+                        placeholder="Serial Number"
+                        className="px-3 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
+                      />
+                      <div className="relative flex items-center">
+                        <input
+                          type={showBambuCode ? "text" : "password"}
+                          value={config.bambu.access_code}
+                          onChange={(e) =>
+                            onUpdateConfig({
+                              ...config,
+                              bambu: { ...config.bambu, access_code: e.target.value },
+                            })
+                          }
+                          placeholder="LAN Access Code"
+                          className="w-full pl-3 pr-8 py-1.5 rounded-lg border border-zinc-800 bg-zinc-900 text-xs font-mono text-zinc-100 focus:outline-none focus:border-sky-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowBambuCode((v) => !v)}
+                          className="absolute right-2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                        >
+                          {showBambuCode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="text-[11px] text-zinc-500">
+                      Requires LAN Only Mode on A1 screen (note: LAN Only Mode disables Bambu Handy).
+                    </div>
+                  </>
+                )}
+
+                {bambuAuthMsg && (
+                  <div
+                    className={`text-xs ${
+                      bambuAuthMsg === "Sign-in cancelled."
+                        ? "text-zinc-400"
+                        : bambuAuthErr
+                          ? "text-rose-400"
+                          : "text-emerald-400"
+                    }`}
+                  >
+                    {bambuAuthMsg}
+                  </div>
+                )}
 
                 {bambu.error && config.bambu.enabled && (
                   <div className="text-xs text-rose-400 font-mono truncate">{bambu.error}</div>

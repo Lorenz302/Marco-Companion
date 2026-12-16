@@ -39,9 +39,30 @@ export interface WifiCfg {
 
 export interface BambuCfg {
   enabled: boolean;
+  mode: "cloud" | "lan";
+  region: "us" | "cn";
+  cloud_email: string;
+  cloud_uid: string;
+  cloud_token: string;
+  cloud_token_exp: number;
+  device_name: string;
   ip: string;
   serial: string;
   access_code: string;
+}
+
+export interface BambuDevice {
+  dev_id: string;
+  name: string;
+  model: string;
+  online: boolean;
+}
+
+export interface BambuLoginResult {
+  status: "ok" | "verify_code" | "tfa";
+  message: string;
+  devices: BambuDevice[];
+  config?: MarcoConfig;
 }
 
 export interface BambuState {

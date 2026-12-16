@@ -1295,6 +1295,52 @@ fn get_config(shared: State<Arc<SharedApp>>) -> MarcoConfig {
 }
 
 #[tauri::command]
+fn bambu_cloud_login(
+    email: String,
+    password: String,
+    region: String,
+    shared: State<Arc<SharedApp>>,
+) -> Result<bambu::BambuLoginResult, String> {
+    bambu::cloud_login(&shared, email, password, region)
+}
+
+#[tauri::command]
+fn bambu_cloud_verify(
+    email: String,
+    code: String,
+    region: String,
+    shared: State<Arc<SharedApp>>,
+) -> Result<bambu::BambuLoginResult, String> {
+    bambu::cloud_verify(&shared, email, code, region)
+}
+
+#[tauri::command]
+fn bambu_cloud_logout(shared: State<Arc<SharedApp>>) -> Result<MarcoConfig, String> {
+    bambu::cloud_logout(&shared)
+}
+
+#[tauri::command]
+async fn bambu_cloud_web_login(
+    region: String,
+    app: AppHandle,
+    shared: State<'_, Arc<SharedApp>>,
+) -> Result<bambu::BambuLoginResult, String> {
+    let shared_arc = Arc::clone(&shared);
+    tauri::async_runtime::spawn_blocking(move || bambu::cloud_web_login(&app, &shared_arc, region))
+        .await
+        .map_err(|_| "Sign-in cancelled.".to_string())?
+}
+
+#[tauri::command]
+fn bambu_cloud_token_login(
+    token: String,
+    region: String,
+    shared: State<Arc<SharedApp>>,
+) -> Result<bambu::BambuLoginResult, String> {
+    bambu::cloud_token_login(&shared, token, region)
+}
+
+#[tauri::command]
 fn save_config(cfg: MarcoConfig, shared: State<Arc<SharedApp>>) -> Result<(), String> {
     let old = shared.config.lock().unwrap().clone();
     config::save_config(&cfg)?;
@@ -1953,7 +1999,12 @@ pub fn run() {
             unpair_marco_wifi,
             refresh_wifi_info,
             open_extension_folder,
-            install_pawnio_driver
+            install_pawnio_driver,
+            bambu_cloud_login,
+            bambu_cloud_verify,
+            bambu_cloud_logout,
+            bambu_cloud_web_login,
+            bambu_cloud_token_login
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -2069,6 +2120,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let min_to_tray = shared_close
                     .config
