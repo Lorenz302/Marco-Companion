@@ -244,7 +244,7 @@ class _ADLPMLogDataOutput(ctypes.Structure):
 class AmdAdlReader:
     """Zero-admin AMD RX (RDNA2/RDNA3) GPU temp & usage reader via built-in atiadlxx.dll."""
     PMLOG_TEMP_EDGE = 8
-    PMLOG_GFX_ACTIVITY = 14
+    PMLOG_GFX_ACTIVITY = 19  # ADL_PMLOG_INFO_ACTIVITY_GFX (14 is ADL_PMLOG_FAN_RPM)
 
     def __init__(self):
         self.ok = False
@@ -276,7 +276,8 @@ class AmdAdlReader:
             out.size = ctypes.sizeof(out)
             if self._fn_pm(self.ctx, self.adapter_idx, ctypes.byref(out)) == 0:
                 t = out.sensors[self.PMLOG_TEMP_EDGE].value if out.sensors[self.PMLOG_TEMP_EDGE].supported else 0
-                u = out.sensors[self.PMLOG_GFX_ACTIVITY].value if out.sensors[self.PMLOG_GFX_ACTIVITY].supported else 0
+                raw_u = out.sensors[self.PMLOG_GFX_ACTIVITY].value if out.sensors[self.PMLOG_GFX_ACTIVITY].supported else 0
+                u = raw_u if 0 <= raw_u <= 100 else 0
                 return int(t), int(u)
         except Exception:
             pass

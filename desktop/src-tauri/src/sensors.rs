@@ -84,8 +84,11 @@ impl AmdAdl {
                 sensors: [AdlSingleSensorData::default(); 256],
             };
             if pm_fn(self.ctx, 0, &mut out) == 0 {
+                // ADL_PMLOG_TEMPERATURE_EDGE = 8, ADL_PMLOG_INFO_ACTIVITY_GFX = 19
+                // (index 14 is ADL_PMLOG_FAN_RPM, not GPU utilization %)
                 let temp = if out.sensors[8].supported != 0 { out.sensors[8].value } else { 0 };
-                let usage = if out.sensors[14].supported != 0 { out.sensors[14].value } else { 0 };
+                let raw_usage = if out.sensors[19].supported != 0 { out.sensors[19].value } else { 0 };
+                let usage = if (0..=100).contains(&raw_usage) { raw_usage } else { 0 };
                 return (temp, usage);
             }
         }
@@ -452,7 +455,8 @@ impl TelemetryReader {
         // Priority for GPU %: Windows PDH (matches Task Manager/TrafficMonitor!) -> HWiNFO -> AMD ADL
         let gpu_u = pdh_gpu
             .map(|p| p.max(adl_u))
-            .unwrap_or_else(|| if hw_gpu_u > 0 { hw_gpu_u } else { adl_u });
+            .unwrap_or_else(|| if hw_gpu_u > 0 { hw_gpu_u } else { adl_u })
+            .clamp(0, 100);
 
         TelemetrySnapshot {
             cpu,
