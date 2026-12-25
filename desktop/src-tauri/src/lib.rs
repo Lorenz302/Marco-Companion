@@ -593,7 +593,9 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                     let _ = port.write_all(build_tabs_packet(&cfg_now).as_bytes());
                     let _ = port.write_all(b"{\"gif_ls\":true}\n");
                     let _ = port.write_all(b"{\"fw_ver\":1}\n");
-                    let _ = port.write_all(b"{\"wifi_info\":true}\n");
+                    if !is_wifi {
+                        let _ = port.write_all(b"{\"wifi_info\":true}\n");
+                    }
                     {
                         let b_snap = shared.state.lock().unwrap().bambu.clone();
                         if b_snap.active {
@@ -844,7 +846,9 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                             }
                         }
 
-                        line_buf.clear();
+                        if line_buf.len() > 8192 {
+                            line_buf.clear();
+                        }
                         match port.read_line(&mut line_buf) {
                             Ok(n) if n > 0 => {
                                 last_rx = Instant::now();
@@ -1111,6 +1115,7 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                                         shared.push_log(&app, format!("[ESP32] {}", safe));
                                     }
                                 }
+                                line_buf.clear();
                             }
                             Ok(_) => {
                                 if is_wifi {
@@ -1156,6 +1161,8 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                             let vol_now = win_actions::get_master_volume();
                             let now_local = chrono::Local::now();
                             let hr = now_local.hour() as i32;
+                            let epoch_sec = now_local.timestamp();
+                            let tz_off_sec = now_local.offset().local_minus_utc();
                             let time_str = now_local.format("%I:%M %p").to_string().trim_start_matches('0').to_string();
                             let date_str = now_local
                                 .format("%a, %b %e")
@@ -1175,6 +1182,8 @@ fn start_serial_worker(shared: Arc<SharedApp>, app: AppHandle) {
                                 "up": snap.up_mbps,
                                 "dn": snap.dn_mbps,
                                 "hr": hr,
+                                "epoch": epoch_sec,
+                                "tz_off": tz_off_sec,
                                 "tm": time_str,
                                 "dt": date_str,
                                 "song": song_short,
