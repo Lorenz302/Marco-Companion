@@ -55,6 +55,9 @@
   - Auto-reset into download mode fails with `Wrong boot mode detected (0x13)`. **Workaround:** Hold `BOOT` → tap `RST` → release `BOOT`, then flash with `esptool --before no-reset`.
 - **Wiring Tip:** Ribbon bundles labeled with masking tape (`T1/T2 R1` and `T3 R2`) keep the 15 parallel wires neat and easy to trace.
 - **`TFT_eSPI@2.5.43` + `esp32:esp32@4.0.0` Compatibility Patch:** Replaced deprecated `gpio_input_get()` with `GPIO.in` in `TFT_eSPI/Processors/TFT_eSPI_ESP32.c` (`readByte()`).
+- **Companion App Updates & `resources\` Folder (`-- °C` CPU Temp Pitfall):**
+  - `marco-companion.exe` relies on the sibling `resources\sensor-helper\marco-sensor-helper.exe` (+ `LibreHardwareMonitorLib.dll` and helper DLLs) to read CPU °C via PawnIO. Always update the installed app by running the generated NSIS installer (`desktop\src-tauri\target\release\bundle\nsis\`) rather than copying `marco-companion.exe` by itself.
+  - Clearing repo build caches (`desktop\src-tauri\target`, `desktop\dist`, `desktop\.vite`) after installing is safe and does not affect the installed `resources\` folder.
 
 ---
 
@@ -113,3 +116,6 @@
 - [ ] **PC Hardware Note:** AMD RX 6650 XT GPU + HWiNFO installed (use for live CPU/GPU temps & usage in PC Companion).
 - [ ] **Case Mounting Decision (Milestone 5)** (`Planned`): Currently using Purple `Goouuu 38P V4` Expansion Board (has M3 screw holes + clean `3.3V`/`GND` rails). Revisit in Milestone 5 whether to house the purple board directly or switch to a compact 3D-printed snap-in cradle for the bare ESP32.
 - [x] **IR Noise Filter** (`Done`): Filtered out `Protocol == UNKNOWN` stray frames.
+- [ ] **Sensor Helper Prevention Ideas (Avoid Silent `-- °C` CPU Temp):**
+  - **Option 1 — Missing-Helper Warning (Lightweight):** When `find_sensor_helper()` in `desktop/src-tauri/src/sensors.rs` returns `None`, log a clear warning to **Activity Log** and show `"Sensor helper missing — reinstall Companion"` in the CPU Telemetry card instead of failing silently with `-- °C`.
+  - **Option 2 — Self-Healing / Portable `.exe`:** Embed or extract `resources\sensor-helper\` into `%LOCALAPPDATA%\MarcoCompanion\sensor-helper\` at startup if missing next to `marco-companion.exe`, so even a manually copied standalone `.exe` keeps CPU °C working.
